@@ -56,7 +56,16 @@ RESOURCE_BASE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 BASE = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 DATA = BASE / "data"
 DB_PATH = DATA / "machine.db"
+LOG_PATH = DATA / "machine.log"
 DATA.mkdir(exist_ok=True)
+
+def log_line(msg: str):
+    try:
+        line = f"[{ts()}] {msg}\n"
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
 
 console = Console() if RICH else None
 VERSION = "0.2.1"
@@ -932,6 +941,7 @@ class NodeHandler(BaseHTTPRequestHandler):
                 self._json({"error": "bilinmeyen action"}, 400)
                 return
             con = db(); store_action(con, pid, name, act, "ok", ""); con.close()
+            log_line(f"action ok pid={pid} name={name} action={act}")
             self._json({"ok": True, "pid": pid, "action": act, "name": name})
         except Exception as e:
             try:
