@@ -54,10 +54,24 @@ except Exception:
 
 RESOURCE_BASE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 BASE = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
-DATA = BASE / "data"
+# Persistent data: survives PyInstaller --clean rebuilds when frozen.
+_DATA_DEFAULT = BASE / "data"
+_DATA_PERSIST = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'TheMachine' / 'data'
+if getattr(sys, 'frozen', False):
+    DATA = _DATA_PERSIST
+    # one-time migration from old in-dist data
+    try:
+        if _DATA_DEFAULT.exists() and not DATA.exists():
+            import shutil as _shutil
+            DATA.parent.mkdir(parents=True, exist_ok=True)
+            _shutil.copytree(_DATA_DEFAULT, DATA)
+    except Exception:
+        pass
+else:
+    DATA = _DATA_DEFAULT
 DB_PATH = DATA / "machine.db"
 LOG_PATH = DATA / "machine.log"
-DATA.mkdir(exist_ok=True)
+DATA.mkdir(parents=True, exist_ok=True)
 
 def log_line(msg: str):
     try:
