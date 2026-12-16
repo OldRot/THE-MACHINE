@@ -746,9 +746,14 @@ def _bs_scores(cats):
 
 FACE_RATIO_IDS = [33, 133, 362, 263, 168, 1, 94, 10, 105, 336, 55, 285]
 
-def _face_print(lm):
+def _face_print(lm, yaw_deg=0.0):
     import math as _m
     pts = [(p.x, p.y) for p in lm]
+    cyaw = _m.cos(_m.radians(yaw_deg))
+    if cyaw < 0.5:
+        cyaw = 0.5
+    cx = (pts[33][0] + pts[263][0]) / 2
+    pts = [(cx + (x - cx) / cyaw, y) for x, y in pts]
     base = max(1e-6, _m.hypot(pts[33][0] - pts[263][0], pts[33][1] - pts[263][1]))
     sel = [pts[i] for i in FACE_RATIO_IDS]
     vec = []
@@ -873,7 +878,7 @@ def _face_worker():
                 expr = "ALERT"
             else:
                 expr = "NEUTRAL"
-            vec = _face_print(lm)
+            vec = _face_print(lm, yaw)
             just_enrolled = False
             if admin_print is None:
                 enroll_buf.append(vec)
