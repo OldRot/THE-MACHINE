@@ -752,6 +752,19 @@ window.__machine = { state, midnightReset, openCase };
   const st = $('vc-status'), procs=$('vc-procs'), audit=$('vc-audit');
   $('vc-hide').onclick = ()=>{ panel.style.display='none'; const b=document.createElement('button'); b.textContent='CTRL'; b.style.cssText='position:fixed;right:10px;bottom:10px;z-index:9999;background:#000;color:#7CFF7C;border:1px solid #355;padding:4px 8px;font:11px monospace;cursor:pointer'; b.onclick=()=>{b.remove(); panel.style.display='block';}; document.body.appendChild(b); };
   $('vc-refresh').onclick = ()=>refresh();
+  // LOG button
+  const logBtn = document.createElement('button');
+  logBtn.textContent = 'LOG';
+  logBtn.style.cssText = "background:#001a12;color:#7CFF7C;border:1px solid #244;padding:2px 8px;cursor:pointer;margin-left:4px";
+  $('vc-refresh').after(logBtn);
+  logBtn.onclick = async ()=>{
+    try{
+      const r = await jget('/api/log?limit=60');
+      const lines = (r.lines||[]).slice(-30);
+      audit.innerHTML = lines.length ? lines.map(l=>`<div>${String(l).replace(/[<>&]/g,'')}</div>`).join('') : '<div style="color:#567">log bos</div>';
+      log('LOG gosterildi');
+    }catch(e){ st.textContent='log hata: '+e.message; }
+  };
   $('vc-auto').onclick = async ()=>{
     try{
       const cur = await jget('/api/autostart');
@@ -823,7 +836,8 @@ window.__machine = { state, midnightReset, openCase };
       const an = (s.anomalies||[]).length;
       const fg = s.foreground || {};
       const fgTxt = fg.name ? `${fg.name} / ${String(fg.title||'').slice(0,28)}` : '-';
-      st.textContent = `admin=${admin.is_admin?'EVET':'HAYIR'} | etw=${etw.available?'AKTIF':'KAPALI'} (${etw.reason||'-'}) | olay=${an} | fg=${fgTxt} | ${new Date().toLocaleTimeString('tr-TR')}`;
+      const ver = s.version || '?'; const up = s.uptime_s!=null ? s.uptime_s+'s' : '?'; const rc = s.rules_count!=null ? s.rules_count : '?';
+      st.textContent = `v=${ver} up=${up} | admin=${admin.is_admin?'EVET':'HAYIR'} | etw=${etw.available?'AKTIF':'KAPALI'} (${etw.reason||'-'}) | rules=${rc} | olay=${an} | fg=${fgTxt}`;
       st.style.color = admin.is_admin ? '#7CFF7C' : '#ffdf7c';
       renderProcs(s.processes || []);
       try{

@@ -868,6 +868,17 @@ class NodeHandler(BaseHTTPRequestHandler):
             items = [{"pid":p.pid,"ppid":p.ppid,"name":p.name,"cpu":round(p.cpu,1),"mem_mb":round(p.mem_rss/1048576,1),"mem_rss":p.mem_rss,"user":p.username,"exe":p.exe,"status":p.status,"threads":p.threads} for p in procs.values()]
             items.sort(key=lambda x:(-x["cpu"],-x["mem_rss"]))
             self._json({"count":len(items),"items":items[:max(1,min(limit,500))]})
+        elif self.path.startswith("/api/log"):
+            limit = int(qs.get("limit", ["120"])[0])
+            limit = max(1, min(limit, 1000))
+            lines = []
+            if LOG_PATH.exists():
+                try:
+                    with LOG_PATH.open("r", encoding="utf-8", errors="ignore") as f:
+                        lines = f.read().splitlines()[-limit:]
+                except Exception as e:
+                    self._json({"error": str(e)}, 500); return
+            self._json({"path": str(LOG_PATH), "count": len(lines), "lines": lines})
         elif self.path.startswith("/api/face"):
             with FACE_LOCK:
                 self._json(dict(FACE_STATE))
