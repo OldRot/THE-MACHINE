@@ -699,3 +699,141 @@ el.startBtn.addEventListener('click', () => { beep(880, 0.06, 0.04); startFeed()
 el.retryBtn.addEventListener('click', () => { beep(880, 0.06, 0.04); startFeed(el.cameraSelect.value || undefined); });
 window.addEventListener('resize', fitCanvas);
 window.__machine = { state, midnightReset, openCase };
+
+
+// ==================== VESPER CONTROL LAYER (v0.2) ====================
+(function(){
+  const api = 'http://127.0.0.1:8798';
+  function isAdminFace(){
+    const f0 = state.faceData && state.faceData.faces ? state.faceData.faces[0] : null;
+    return !!(f0 && f0.role === 'ADMIN') || (performance.now() < (state.adminUntil||0)) || !!state.god;
+  }
+  async function jget(path){
+    const r = await fetch(api+path,{cache:'no-store', signal:AbortSignal.timeout(4000)});
+    return await r.json();
+  }
+  async function jpost(path, body){
+    const r = await fetch(api+path,{method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{}), signal:AbortSignal.timeout(6000)});
+    return await r.json();
+  }
+
+  const panel = document.createElement('section');
+  panel.id = 'vesper-control';
+  panel.style.cssText = 'position:fixed; right:10px; bottom:10px; width:min(520px,calc(100vw - 20px)); max-height:46vh; overflow:auto; background:rgba(0,0,0,.88); color:#d7ffd7; border:1px solid rgba(120,255,120,.25); font:11px/1.35 ui-monospace,Consolas,monospace; padding:8px; z-index:9999; backdrop-filter: blur(2px);';
+  panel.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+      <div style="letter-spacing:.12em;color:#7CFF7C;">MACHINE CONTROL // K0</div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="vc-refresh" style="background:#0b0b0b;color:#9f9;border:1px solid #355;padding:2px 6px;cursor:pointer">YENILE</button>
+        <button id="vc-elev" style="background:#0b0b0b;color:#ffdf7c;border:1px solid #665;padding:2px 6px;cursor:pointer">ADMIN YUKSELT</button>
+        <button id="vc-auto" style="background:#0b0b0b;color:#7fdfff;border:1px solid #356;padding:2px 6px;cursor:pointer">AUTOSTART</button>
+        <button id="vc-hide" style="background:#0b0b0b;color:#9f9;border:1px solid #355;padding:2px 6px;cursor:pointer">GIZLE</button>
+      </div>
+    </div>
+    <div id="vc-status" style="color:#9ad39a;margin-bottom:6px;">hazir...</div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+      <label style="display:flex;gap:6px;align-items:center;"><span style="color:#7f9">PID</span><input id="vc-pid" type="number" min="1" style="width:90px;background:#050505;color:#d7ffd7;border:1px solid #355;padding:2px 4px;"></label>
+      <select id="vc-act" style="background:#050505;color:#d7ffd7;border:1px solid #355;padding:2px 4px;">
+        <option value="suspend">suspend</option>
+        <option value="resume">resume</option>
+        <option value="terminate">terminate</option>
+        <option value="kill">kill</option>
+        <option value="priority_low">priority_low</option>
+        <option value="priority_normal">priority_normal</option>
+        <option value="priority_high">priority_high</option>
+      </select>
+      <button id="vc-run" style="background:#140000;color:#ff9a9a;border:1px solid #633;padding:2px 8px;cursor:pointer">UYGULA</button>
+    </div>
+    <div id="vc-procs" style="max-height:18vh;overflow:auto;border-top:1px solid #233;padding-top:4px;"></div>
+    <div id="vc-audit" style="max-height:10vh;overflow:auto;border-top:1px solid #233;padding-top:4px;margin-top:6px;color:#8ab38a;"></div>
+  `;
+  document.body.appendChild(panel);
+  const $ = (id)=>panel.querySelector('#'+id);
+  const st = $('vc-status'), procs=$('vc-procs'), audit=$('vc-audit');
+  $('vc-hide').onclick = ()=>{ panel.style.display='none'; const b=document.createElement('button'); b.textContent='CTRL'; b.style.cssText='position:fixed;right:10px;bottom:10px;z-index:9999;background:#000;color:#7CFF7C;border:1px solid #355;padding:4px 8px;font:11px monospace;cursor:pointer'; b.onclick=()=>{b.remove(); panel.style.display='block';}; document.body.appendChild(b); };
+  $('vc-refresh').onclick = ()=>refresh();
+  $('vc-auto').onclick = async ()=>{
+    try{
+      const cur = await jget('/api/autostart');
+      const next = !cur.enabled;
+      if(!confirm(next ? 'TheMachine Windows ile baslasin mi?' : 'TheMachine autostart kapatilsin mi?')) return;
+      const r = await jpost('/api/autostart',{enabled: next});
+      log('AUTOSTART ' + (r.enabled ? 'ON' : 'OFF'));
+      st.textContent = 'autostart=' + (r.enabled ? 'ON' : 'OFF') + ' ' + (r.value||'');
+      refresh();
+    }catch(e){ st.textContent='autostart hata: '+e.message; }
+  };
+  $('vc-elev').onclick = async ()=>{
+    try{
+      const r = await jpost('/api/elevate',{});
+      if(r.ok && r.already_admin) { log('ADMIN ALREADY ACTIVE'); st.textContent='zaten admin'; }
+      else if(r.ok) { log('ELEVATION REQUESTED - UAC'); st.textContent='UAC istendi'; }
+      else { log('ELEVATION ERROR - '+(r.error||'?')); st.textContent='hata: '+(r.error||'?'); }
+    }catch(e){ st.textContent='erisim yok: '+e.message; }
+  };
+  $('vc-run').onclick = async ()=>{
+    const pid = parseInt($('vc-pid').value||'0',10);
+    const act = $('vc-act').value;
+    if(!pid){ st.textContent='PID gerekli'; return; }
+    if(!isAdminFace()){ st.textContent='ERISIM REDDI: ADMIN YUZU/GOD MODE GEREKLI'; log('ACTION DENIED - ADMIN REQUIRED'); beep(220,.12,.05); return; }
+    if(act==='terminate' || act==='kill'){
+      if(!confirm(`PID ${pid} icin ${act} uygulansin mi?`)) return;
+    }
+    try{
+      const r = await jpost('/api/action',{pid, action:act});
+      if(r.ok){ log(`ACTION OK ${act} pid=${pid} name=${r.name||''}`); st.textContent=`ok: ${act} ${pid} ${r.name||''}`; }
+      else { log(`ACTION ERR ${act} pid=${pid} - ${r.error||'?'}`); st.textContent='hata: '+(r.error||'?'); }
+      refresh();
+    }catch(e){ st.textContent='erisim yok: '+e.message; }
+  };
+
+  function renderProcs(list){
+    const top = (list||[]).slice().sort((a,b)=>(b.cpu||0)-(a.cpu||0)).slice(0,12);
+    procs.innerHTML = top.map(p=>{
+      const name = String(p.name||'?').replace(/[<>&]/g,'');
+      return `<div style="display:flex;gap:8px;justify-content:space-between;border-bottom:1px solid #111;padding:2px 0;">
+        <span style="color:#7CFF7C;min-width:52px">${p.pid}</span>
+        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${name}</span>
+        <span style="color:#9ad39a;min-width:54px">cpu ${(+p.cpu||0).toFixed(1)}</span>
+        <span style="color:#9ad39a;min-width:70px">mem ${((+p.mem_rss||0)/1048576).toFixed(0)}MB</span>
+        <button data-pid="${p.pid}" data-act="suspend" style="background:#111;color:#ffd27c;border:1px solid #443;cursor:pointer;padding:0 4px">duraklat</button>
+        <button data-pid="${p.pid}" data-act="terminate" style="background:#200;color:#ff9a9a;border:1px solid #633;cursor:pointer;padding:0 4px">sonlandir</button>
+      </div>`;
+    }).join('') || '<div style="color:#678">proses verisi yok</div>';
+    procs.querySelectorAll('button[data-pid]').forEach(btn=>{
+      btn.onclick = async ()=>{
+        if(!isAdminFace()){ log('ACTION DENIED - ADMIN REQUIRED'); st.textContent='ERISIM REDDI: ADMIN YUZU/GOD MODE GEREKLI'; return; }
+        const pid = parseInt(btn.getAttribute('data-pid'),10);
+        const act = btn.getAttribute('data-act');
+        if(act==='terminate' && !confirm(`PID ${pid} sonlandirilsin mi?`)) return;
+        try{
+          const r = await jpost('/api/action',{pid, action:act});
+          log((r.ok?'ACTION OK ':'ACTION ERR ')+act+' pid='+pid+' '+(r.name||r.error||''));
+          refresh();
+        }catch(e){ st.textContent='erisim yok: '+e.message; }
+      };
+    });
+  }
+
+  async function refresh(){
+    try{
+      const s = await jget('/api/state');
+      const admin = s.admin || {};
+      const etw = s.etw || {};
+      const an = (s.anomalies||[]).length;
+      st.textContent = `admin=${admin.is_admin?'EVET':'HAYIR'} | etw=${etw.available?'AKTIF':'KAPALI'} (${etw.reason||'-'}) | olay=${an} | pid=${admin.pid||'?'} | ${new Date().toLocaleTimeString('tr-TR')}`;
+      st.style.color = admin.is_admin ? '#7CFF7C' : '#ffdf7c';
+      renderProcs(s.processes || []);
+      try{
+        const a = await jget('/api/audit?limit=8');
+        const items = (a.actions||[]).map(x=>`<div>${String(x.t||'').slice(11,19)} ${x.result} ${x.action} pid=${x.pid} ${String(x.name||'').replace(/[<>&]/g,'')}</div>`).join('');
+        audit.innerHTML = items || '<div style="color:#567">audit bos</div>';
+      }catch(_){ }
+    }catch(e){
+      st.textContent = 'node erisimi yok: '+e.message;
+      st.style.color = '#ff9a9a';
+    }
+  }
+  refresh();
+  setInterval(refresh, 5000);
+})();

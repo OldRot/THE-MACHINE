@@ -82,6 +82,92 @@ def is_admin() -> bool:
     except Exception:
         return False
 
+def get_foreground_window() -> dict:
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {}
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        name = ""
+        try:
+            name = psutil.Process(int(pid.value)).name()
+        except Exception:
+            pass
+        return {"hwnd": int(hwnd), "title": buf.value[:300], "pid": int(pid.value), "name": name}
+    except Exception:
+        return {}
+
+def list_startup_entries() -> list[dict]:
+    items = []
+    # registry run keys
+    try:
+        import winreg
+        locs = [
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        ]
+        for root, path in locs:
+            try:
+                with winreg.OpenKey(root, path) as k:
+                    i = 0
+                    while True:
+                        try:
+                            name, value, _ = winreg.EnumValue(k, i)
+                            items.append({"source": "registry", "root": "HKCU" if root==winreg.HKEY_CURRENT_USER else "HKLM", "name": name, "value": str(value)[:500]})
+                            i += 1
+                        except OSError:
+                            break
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # startup folder
+    try:
+        startup = Path(os.environ.get("APPDATA","")) / r"Microsoft\Windows\Start Menu\Programs\Startup"
+        if startup.exists():
+            for it in startup.iterdir():
+                items.append({"source":"startup_folder","name":it.name,"value":str(it)})
+    except Exception:
+        pass
+    return items[:80]
+
+def autostart_status() -> dict:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            try:
+                val, _ = winreg.QueryValueEx(k, "TheMachine")
+                return {"enabled": True, "value": str(val)}
+            except OSError:
+                return {"enabled": False, "value": ""}
+    except Exception as e:
+        return {"enabled": False, "error": str(e)}
+
+def set_autostart(enabled: bool) -> dict:
+    import winreg
+    key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+        if enabled:
+            exe = str(BASE / "dist" / "TheMachine" / "TheMachine.exe")
+            if not Path(exe).exists():
+                exe = f'"{sys.executable}" "{BASE / "machine_app.py"}"'
+            else:
+                exe = f'"{exe}"'
+            winreg.SetValueEx(k, "TheMachine", 0, winreg.REG_SZ, exe)
+        else:
+            try:
+                winreg.DeleteValue(k, "TheMachine")
+            except OSError:
+                pass
+    return autostart_status()
+
+
+
 def human_bytes(n: float | int | None) -> str:
     if n is None:
         return "—"
@@ -129,8 +215,18 @@ CREATE TABLE IF NOT EXISTS snapshots(
   t TEXT NOT NULL,
   summary TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS actions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  t TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  action TEXT NOT NULL,
+  result TEXT NOT NULL,
+  detail TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_events_t ON events(t);
 CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+CREATE INDEX IF NOT EXISTS idx_actions_t ON actions(t);
 """
 
 def db() -> sqlite3.Connection:
@@ -151,6 +247,17 @@ def store_events(con: sqlite3.Connection, events: list[dict]) -> None:
 def store_snapshot(con: sqlite3.Connection, summary: dict) -> None:
     con.execute("INSERT INTO snapshots(t,summary) VALUES(?,?)", (ts(), json.dumps(summary, ensure_ascii=False)))
     con.commit()
+
+def store_action(con: sqlite3.Connection, pid: int, name: str, action: str, result: str, detail: str = "") -> None:
+    con.execute("INSERT INTO actions(t,pid,name,action,result,detail) VALUES(?,?,?,?,?,?)",
+                (ts(), int(pid), str(name), str(action), str(result), str(detail)))
+    con.commit()
+
+def list_actions(limit: int = 50) -> list[dict]:
+    con = db()
+    rows = con.execute("SELECT t,pid,name,action,result,detail FROM actions ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+    con.close()
+    return [{"t": r[0], "pid": r[1], "name": r[2], "action": r[3], "result": r[4], "detail": r[5]} for r in rows]
 
 # ---------------------------- collectors ----------------------------
 
@@ -585,9 +692,16 @@ def _node_worker(interval):
                 store_events(con, events)
             summary = build_summary(sysinfo, procs, conns, events)
             store_snapshot(con, summary)
-            top = [{"pid": p.pid, "name": p.name, "cpu": round(p.cpu, 1), "mem_mb": round(p.mem_rss / 1048576, 1)} for p in top_processes(procs, 12)]
+            top = [{"pid": p.pid, "name": p.name, "cpu": round(p.cpu, 1), "mem_rss": p.mem_rss, "mem_mb": round(p.mem_rss / 1048576, 1), "exe": p.exe, "username": p.username} for p in top_processes(procs, 20)]
+            fg = get_foreground_window()
+            startups = list_startup_entries() if not prev_procs else NODE_STATE.get("startups", [])
             with NODE_LOCK:
-                NODE_STATE.update({"t": ts(), "summary": summary, "top": top, "listeners": listeners[:60], "events": recent[-60:], "ready": True, "baseline": not prev_procs, "error": None})
+                NODE_STATE.update({
+                    "t": ts(), "summary": summary, "top": top, "processes": top,
+                    "listeners": listeners[:60], "remotes_public": [r for r in remotes if is_public_ip(r.get("rip",""))][:30],
+                    "foreground": fg, "startups": startups,
+                    "events": recent[-60:], "ready": True, "baseline": not prev_procs, "error": None
+                })
             prev_procs, prev_listeners, prev_remotes = procs, listeners, remotes
         except Exception as e:
             with NODE_LOCK:
@@ -661,10 +775,17 @@ class NodeHandler(BaseHTTPRequestHandler):
                 data = dict(NODE_STATE)
             with ETW_LOCK:
                 data["etw"] = dict(ETW_STATE)
+            data["admin"] = {"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable}
             self._json(data)
         elif self.path.startswith("/api/events"):
             with NODE_LOCK:
                 self._json({"events": NODE_STATE.get("events", [])})
+        elif self.path.startswith("/api/audit"):
+            self._json({"actions": list_actions(int(qs.get("limit", ["50"])[0]))})
+        elif self.path.startswith("/api/admin_status"):
+            self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE)})
+        elif self.path.startswith("/api/autostart"):
+            self._json(autostart_status())
         elif self.path.startswith("/api/face"):
             with FACE_LOCK:
                 self._json(dict(FACE_STATE))
@@ -690,6 +811,27 @@ class NodeHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "not found"}, 404)
     def do_POST(self):
+        if self.path.startswith("/api/autostart"):
+            try:
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode() or "{}")
+                enabled = bool(body.get("enabled"))
+                self._json({"ok": True, **set_autostart(enabled)})
+            except Exception as e:
+                self._json({"error": str(e)}, 400)
+            return
+        if self.path.startswith("/api/elevate"):
+            try:
+                if is_admin():
+                    self._json({"ok": True, "already_admin": True})
+                    return
+                script = str(BASE / "machine_app.py")
+                params = f'"{script}"'
+                ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(BASE), 1)
+                self._json({"ok": True, "elevating": True})
+            except Exception as e:
+                self._json({"error": str(e)}, 400)
+            return
         if not self.path.startswith("/api/action"):
             self._json({"error": "not found"}, 404)
             return
@@ -697,16 +839,28 @@ class NodeHandler(BaseHTTPRequestHandler):
             ln = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(ln).decode() or "{}")
             pid = int(body.get("pid")); act = str(body.get("action") or "")
+            if pid == os.getpid() and act in ("terminate","kill","suspend"):
+                self._json({"error": "kendi surecime bu aksiyon uygulanamaz"}, 400)
+                return
             p = psutil.Process(pid); name = p.name()
             if act == "suspend": p.suspend()
             elif act == "resume": p.resume()
             elif act == "terminate": p.terminate()
             elif act == "kill": p.kill()
+            elif act == "priority_low": p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            elif act == "priority_normal": p.nice(psutil.NORMAL_PRIORITY_CLASS)
+            elif act == "priority_high": p.nice(psutil.HIGH_PRIORITY_CLASS)
             else:
+                con = db(); store_action(con, pid, name, act, "rejected", "bilinmeyen action"); con.close()
                 self._json({"error": "bilinmeyen action"}, 400)
                 return
+            con = db(); store_action(con, pid, name, act, "ok", ""); con.close()
             self._json({"ok": True, "pid": pid, "action": act, "name": name})
         except Exception as e:
+            try:
+                con = db(); store_action(con, int(body.get("pid",0) or 0), str(body.get("name","?")), str(body.get("action","?")), "error", str(e)); con.close()
+            except Exception:
+                pass
             self._json({"error": str(e)}, 400)
 
 def cmd_serve(args):
