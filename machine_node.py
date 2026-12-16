@@ -750,7 +750,9 @@ def _node_worker(interval):
             startups = list_startup_entries() if not prev_procs else NODE_STATE.get("startups", [])
             with NODE_LOCK:
                 NODE_STATE.update({
-                    "t": ts(), "summary": summary, "top": top, "processes": top,
+                    "t": ts(), "version": VERSION, "uptime_s": int(time.time()-START_TS),
+                    "summary": summary, "top": top, "processes": top,
+                    "proc_count": len(procs),
                     "listeners": listeners[:60], "remotes_public": [r for r in remotes if is_public_ip(r.get("rip",""))][:30],
                     "foreground": fg, "startups": startups,
                     "events": recent[-60:], "ready": True, "baseline": not prev_procs, "error": None
