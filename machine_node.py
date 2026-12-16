@@ -59,6 +59,8 @@ DB_PATH = DATA / "machine.db"
 DATA.mkdir(exist_ok=True)
 
 console = Console() if RICH else None
+VERSION = "0.2.1"
+START_TS = time.time()
 
 # ---------------------------- utils ----------------------------
 
@@ -835,6 +837,8 @@ class NodeHandler(BaseHTTPRequestHandler):
             self._json({"actions": list_actions(int(qs.get("limit", ["50"])[0]))})
         elif self.path.startswith("/api/admin_status"):
             self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE)})
+        elif self.path.startswith("/api/health"):
+            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "t": ts()})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
         elif self.path.startswith("/api/rules"):
