@@ -821,7 +821,9 @@ window.__machine = { state, midnightReset, openCase };
       const admin = s.admin || {};
       const etw = s.etw || {};
       const an = (s.anomalies||[]).length;
-      st.textContent = `admin=${admin.is_admin?'EVET':'HAYIR'} | etw=${etw.available?'AKTIF':'KAPALI'} (${etw.reason||'-'}) | olay=${an} | pid=${admin.pid||'?'} | ${new Date().toLocaleTimeString('tr-TR')}`;
+      const fg = s.foreground || {};
+      const fgTxt = fg.name ? `${fg.name} / ${String(fg.title||'').slice(0,28)}` : '-';
+      st.textContent = `admin=${admin.is_admin?'EVET':'HAYIR'} | etw=${etw.available?'AKTIF':'KAPALI'} (${etw.reason||'-'}) | olay=${an} | fg=${fgTxt} | ${new Date().toLocaleTimeString('tr-TR')}`;
       st.style.color = admin.is_admin ? '#7CFF7C' : '#ffdf7c';
       renderProcs(s.processes || []);
       try{

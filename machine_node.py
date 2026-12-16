@@ -52,7 +52,8 @@ try:
 except Exception:
     RICH = False
 
-BASE = Path(__file__).resolve().parent
+RESOURCE_BASE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+BASE = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 DATA = BASE / "data"
 DB_PATH = DATA / "machine.db"
 DATA.mkdir(exist_ok=True)
@@ -403,6 +404,49 @@ def diff_remotes(prev, cur):
     prevk = {key(c) for c in prev}
     return [c for c in cur if key(c) not in prevk]
 
+def load_rules():
+    rp = BASE / "rules.json"
+    if not rp.exists():
+        return []
+    try:
+        data = json.loads(rp.read_text(encoding="utf-8"))
+        return [r for r in data.get("rules", []) if r.get("enabled", True)]
+    except Exception:
+        return []
+
+def evaluate_rules(rules, *, events, face_role=None, now_dt=None):
+    out = []
+    now_dt = now_dt or now()
+    hr = now_dt.hour
+    for r in rules:
+        when = r.get("when", {})
+        ok = True
+        if "hour_range" in when:
+            a,b = when["hour_range"]
+            if not (int(a) <= hr <= int(b)):
+                ok = False
+        if ok and "face_role" in when:
+            if str(face_role or "").upper() != str(when["face_role"]).upper():
+                ok = False
+        if ok and "event_kind" in when:
+            kind = str(when["event_kind"])
+            matches = [e for e in events if e.get("kind")==kind]
+            min_count = int(when.get("min_count", 1))
+            if len(matches) < min_count:
+                ok = False
+        if not ok:
+            continue
+        then = r.get("then", {})
+        out.append({
+            "t": ts(),
+            "kind": "rule_" + str(r.get("id","rule")),
+            "severity": then.get("severity","medium"),
+            "title": then.get("title", r.get("id","rule")),
+            "detail": f"rule={r.get('id')} hour={hr} face_role={face_role}",
+            "meta": {"rule": r.get("id"), "face_role": face_role},
+        })
+    return out
+
 def score_events(new_procs, new_listeners, new_remotes, all_procs):
     evs = []; t = ts()
     for p in new_procs:
@@ -688,6 +732,13 @@ def _node_worker(interval):
             events = []
             if prev_procs:
                 events = score_events(diff_snapshots(prev_procs, procs)["new"], diff_listeners(prev_listeners, listeners), diff_remotes(prev_remotes, remotes), procs)
+                try:
+                    with FACE_LOCK:
+                        f0 = (FACE_STATE.get("faces") or [None])[0]
+                        frole = (f0 or {}).get("role") if f0 else None
+                    events.extend(evaluate_rules(load_rules(), events=events, face_role=frole, now_dt=now()))
+                except Exception:
+                    pass
                 recent.extend(events); recent = recent[-200:]
                 store_events(con, events)
             summary = build_summary(sysinfo, procs, conns, events)
@@ -786,6 +837,21 @@ class NodeHandler(BaseHTTPRequestHandler):
             self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE)})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
+        elif self.path.startswith("/api/rules"):
+            rp = BASE / "rules.json"
+            if rp.exists():
+                try:
+                    self._json(json.loads(rp.read_text(encoding="utf-8")))
+                except Exception as e:
+                    self._json({"error": str(e)}, 400)
+            else:
+                self._json({"version":1,"rules":[]})
+        elif self.path.startswith("/api/processes"):
+            limit = int(qs.get("limit", ["80"])[0])
+            procs = collect_processes()
+            items = [{"pid":p.pid,"ppid":p.ppid,"name":p.name,"cpu":round(p.cpu,1),"mem_mb":round(p.mem_rss/1048576,1),"mem_rss":p.mem_rss,"user":p.username,"exe":p.exe,"status":p.status,"threads":p.threads} for p in procs.values()]
+            items.sort(key=lambda x:(-x["cpu"],-x["mem_rss"]))
+            self._json({"count":len(items),"items":items[:max(1,min(limit,500))]})
         elif self.path.startswith("/api/face"):
             with FACE_LOCK:
                 self._json(dict(FACE_STATE))
@@ -843,6 +909,10 @@ class NodeHandler(BaseHTTPRequestHandler):
                 self._json({"error": "kendi surecime bu aksiyon uygulanamaz"}, 400)
                 return
             p = psutil.Process(pid); name = p.name()
+            critical = {"csrss.exe","wininit.exe","winlogon.exe","lsass.exe","services.exe","smss.exe","system","registry","memcompression"}
+            if name.lower() in critical and act in ("terminate","kill","suspend"):
+                self._json({"error": f"kritik sistem sureci korunuyor: {name}"}, 400)
+                return
             if act == "suspend": p.suspend()
             elif act == "resume": p.resume()
             elif act == "terminate": p.terminate()
@@ -879,8 +949,8 @@ def cmd_serve(args):
 
 # ---------------------------- face telemetry (MediaPipe) ----------------------------
 
-FACE_MODEL = Path(__file__).resolve().parent / "models" / "face_landmarker.task"
-ADMIN_TEMPLATE_PATH = Path(__file__).resolve().parent / "admin_template.json"
+FACE_MODEL = RESOURCE_BASE / "models" / "face_landmarker.task"
+ADMIN_TEMPLATE_PATH = BASE / "admin_template.json"
 FACE_STATE = {"available": False, "reason": "baslatilmadi", "faces": [], "landmarks": [], "fps": 0, "t": None, "admin_enrolled": False}
 FACE_LOCK = threading.Lock()
 FACE_JPEG = {"data": None, "seq": 0}
