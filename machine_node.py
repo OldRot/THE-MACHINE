@@ -68,7 +68,7 @@ def log_line(msg: str):
         pass
 
 console = Console() if RICH else None
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 START_TS = time.time()
 
 # ---------------------------- utils ----------------------------
@@ -444,6 +444,21 @@ def evaluate_rules(rules, *, events, face_role=None, now_dt=None):
             matches = [e for e in events if e.get("kind")==kind]
             min_count = int(when.get("min_count", 1))
             if len(matches) < min_count:
+                ok = False
+        if ok and "proc_name_regex" in when:
+            import re as _re
+            pat = when["proc_name_regex"]
+            try:
+                rx = _re.compile(pat, _re.I)
+            except Exception:
+                rx = None
+            matches = []
+            if rx:
+                for e in events:
+                    name = str((e.get('meta') or {}).get('name') or e.get('title') or '')
+                    if rx.search(name):
+                        matches.append(e)
+            if len(matches) < int(when.get('min_count', 1)):
                 ok = False
         if not ok:
             continue
