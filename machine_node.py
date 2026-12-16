@@ -887,7 +887,8 @@ class NodeHandler(BaseHTTPRequestHandler):
                 pass
             face_ok = bool(FACE_STATE.get('available'))
             face_enrolled = bool(FACE_STATE.get('admin_enrolled'))
-            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "face_available": face_ok, "face_admin_enrolled": face_enrolled, "last_action": last, "t": ts()})
+            face_reason = FACE_STATE.get('reason') or ''
+            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "face_available": face_ok, "face_admin_enrolled": face_enrolled, "face_reason": face_reason, "last_action": last, "t": ts()})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
         elif self.path.startswith("/api/rules"):
