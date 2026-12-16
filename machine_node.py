@@ -879,7 +879,13 @@ class NodeHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/admin_status"):
             self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE)})
         elif self.path.startswith("/api/health"):
-            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "rules_count": len(load_rules()), "t": ts()})
+            last = {}
+            try:
+                c = db(); r = c.execute("SELECT t,action,name,result FROM actions ORDER BY id DESC LIMIT 1").fetchone(); c.close()
+                if r: last = {"t":r["t"],"action":r["action"],"name":r["name"],"result":r["result"]}
+            except Exception:
+                pass
+            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "last_action": last, "t": ts()})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
         elif self.path.startswith("/api/rules"):
