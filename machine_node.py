@@ -594,6 +594,53 @@ def _node_worker(interval):
                 NODE_STATE["error"] = str(e)
         time.sleep(interval)
 
+# ---------------------------- ETW kernel sensor (K0) ----------------------------
+
+ETW_STATE = {"available": False, "reason": "baslatilmadi", "session": "THEMACHINE-K0", "recent": [], "count": 0}
+ETW_LOCK = threading.Lock()
+
+def _etw_worker():
+    sess = ETW_STATE["session"]
+    def fail(reason):
+        with ETW_LOCK:
+            ETW_STATE.update({"available": False, "reason": reason})
+    if not is_admin():
+        fail("admin gerekli: yukseltilmis terminalden baslat (Kernel-Process ETW oturumu)")
+        return
+    subprocess.run(["logman", "stop", sess, "-ets"], capture_output=True)
+    r = subprocess.run(["logman", "create", "trace", sess, "-ow", "-p", "Microsoft-Windows-Kernel-Process", "0xFFFFFFFF", "-rt"], capture_output=True, text=True)
+    if r.returncode != 0:
+        r2 = subprocess.run(["logman", "create", "trace", sess, "-ow", "-p", "{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0CD16}", "0xFFFFFFFF", "-rt"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            fail(f"logman oturumu acilamadi: {((r.stderr or '') + (r2.stderr or '')).strip()[:200]}")
+            return
+    with ETW_LOCK:
+        ETW_STATE.update({"available": True, "reason": ""})
+    try:
+        proc = subprocess.Popen(["tracerpt", "-rt", sess], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except Exception as e:
+        fail(f"tracerpt baslatilamadi: {e}")
+        return
+    interesting = ("ProcessStart", "ProcessStop", "ThreadStart", "ThreadStop", "ImageLoad", "ImageUnload")
+    try:
+        for line in proc.stdout:
+            kind = next((k for k in interesting if k in line), None)
+            if kind is None:
+                continue
+            ev = {"t": ts(), "kind": "etw_" + kind.lower(), "title": kind, "detail": line.strip()[:220]}
+            with ETW_LOCK:
+                ETW_STATE["recent"] = ([ev] + ETW_STATE["recent"])[:100]
+                ETW_STATE["count"] += 1
+    except Exception:
+        pass
+    finally:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        subprocess.run(["logman", "stop", sess, "-ets"], capture_output=True)
+        fail("tracerpt akisi kapandi")
+
 class NodeHandler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -611,7 +658,10 @@ class NodeHandler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "node": "MACHINE", "ready": NODE_STATE.get("ready")})
         elif self.path.startswith("/api/state"):
             with NODE_LOCK:
-                self._json(dict(NODE_STATE))
+                data = dict(NODE_STATE)
+            with ETW_LOCK:
+                data["etw"] = dict(ETW_STATE)
+            self._json(data)
         elif self.path.startswith("/api/events"):
             with NODE_LOCK:
                 self._json({"events": NODE_STATE.get("events", [])})
@@ -664,6 +714,8 @@ def cmd_serve(args):
     worker.start()
     face_worker = threading.Thread(target=_face_worker, daemon=True)
     face_worker.start()
+    etw_worker = threading.Thread(target=_etw_worker, daemon=True)
+    etw_worker.start()
     srv = ThreadingHTTPServer(("127.0.0.1", int(args.port)), NodeHandler)
     print(f"MACHINE NODE API http://127.0.0.1:{args.port} adresinde dinliyor (Ctrl+C ile durdur)")
     try:

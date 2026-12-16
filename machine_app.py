@@ -41,6 +41,7 @@ def main():
         mn.ADMIN_TEMPLATE_PATH = Path(sys.executable).resolve().parent / "admin_template.json"
     threading.Thread(target=mn._node_worker, args=(4,), daemon=True).start()
     threading.Thread(target=mn._face_worker, daemon=True).start()
+    threading.Thread(target=mn._etw_worker, daemon=True).start()
     api_srv = mn.ThreadingHTTPServer(("127.0.0.1", 8798), mn.NodeHandler)
     threading.Thread(target=api_srv.serve_forever, daemon=True).start()
     handler = functools.partial(QuietHandler, directory=str(frontend_dir()))
