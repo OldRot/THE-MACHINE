@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+build/
+dist/
+data/
+models/*.task
+admin_template.json
+_append.py
+_append2.py
+fix.py
+*.log
+.venv/

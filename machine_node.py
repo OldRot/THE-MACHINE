@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""
+MACHINE NODE — local system intelligence / surveillance terminal.
+Real telemetry. Local-only. No simulation.
+
+Capabilities (no-admin user mode):
+  - Process tree, cmdlines, owners, cpu/mem, threads, exe paths
+  - Listening ports and live TCP/UDP connections (with owning PID)
+  - Network exposure summary (remote endpoints, public IPs)
+  - System state: CPU, RAM, disk, boot, users, uptime
+  - Event diffing: new/exit processes, new listeners, new remote connections
+  - Rule-based anomaly scoring
+  - SQLite history
+  - Optional local LLM summary via Ollama (llama3.1 / qwen2.5:0.5b)
+
+Not possible without admin/driver: kernel memory read, kernel callbacks/hooks,
+ETW kernel session, loading a driver. This node is honest about that boundary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime as dt
+import json
+import os
+import platform
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+try:
+    from rich import box
+    from rich.align import Align
+    from rich.console import Console
+    from rich.layout import Layout
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    RICH = True
+except Exception:
+    RICH = False
+
+BASE = Path(__file__).resolve().parent
+DATA = BASE / "data"
+DB_PATH = DATA / "machine.db"
+DATA.mkdir(exist_ok=True)
+
+console = Console() if RICH else None
+
+# ---------------------------- utils ----------------------------
+
+def now() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+def ts() -> str:
+    return now().strftime("%Y-%m-%d %H:%M:%S %z")
+
+def short_ts() -> str:
+    return now().strftime("%H:%M:%S")
+
+def safe(fn, default=None):
+    try:
+        return fn()
+    except Exception:
+        return default
+
+def is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+def human_bytes(n: float | int | None) -> str:
+    if n is None:
+        return "—"
+    n = float(n)
+    for u in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(n) < 1024:
+            return f"{n:.1f}{u}" if u != "B" else f"{int(n)}B"
+        n /= 1024
+    return f"{n:.1f}PB"
+
+def local_ips() -> set[str]:
+    ips = {"127.0.0.1", "::1"}
+    for name, addrs in (psutil.net_if_addrs() or {}).items():
+        for a in addrs:
+            if a.address:
+                ips.add(a.address.split("%")[0])
+    return ips
+
+PRIVATE_RE = re.compile(
+    r"^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|169\.254\.|::1$|fe80:|fc|fd)"
+)
+
+def is_public_ip(ip: str) -> bool:
+    if not ip:
+        return False
+    ip = ip.split("%")[0]
+    if ip in ("0.0.0.0", "::", "*"):
+        return False
+    return not bool(PRIVATE_RE.match(ip.lower()))
+
+# ---------------------------- db ----------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  t TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  meta TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshots(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  t TEXT NOT NULL,
+  summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_t ON events(t);
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+"""
+
+def db() -> sqlite3.Connection:
+    con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript(SCHEMA)
+    return con
+
+def store_events(con: sqlite3.Connection, events: list[dict]) -> None:
+    if not events:
+        return
+    con.executemany(
+        "INSERT INTO events(t,kind,severity,title,detail,meta) VALUES(?,?,?,?,?,?)",
+        [(e["t"], e["kind"], e["severity"], e["title"], e["detail"], json.dumps(e.get("meta",{}), ensure_ascii=False)) for e in events],
+    )
+    con.commit()
+
+def store_snapshot(con: sqlite3.Connection, summary: dict) -> None:
+    con.execute("INSERT INTO snapshots(t,summary) VALUES(?,?)", (ts(), json.dumps(summary, ensure_ascii=False)))
+    con.commit()
+
+# ---------------------------- collectors ----------------------------
+
+@dataclass
+class ProcInfo:
+    pid: int
+    ppid: int
+    name: str
+    exe: str
+    username: str
+    cmdline: str
+    create_time: float
+    cpu: float
+    mem_rss: int
+    threads: int
+    status: str
+
+def collect_processes() -> dict[int, ProcInfo]:
+    procs: dict[int, ProcInfo] = {}
+    # prime cpu_percent
+    for p in psutil.process_iter(["pid"]):
+        safe(lambda p=p: p.cpu_percent(None), None)
+    time.sleep(0.15)
+    attrs = ["pid","ppid","name","exe","username","cmdline","create_time","cpu_percent","memory_info","num_threads","status"]
+    for p in psutil.process_iter(attrs):
+        try:
+            i = p.info
+            cmd = i.get("cmdline") or []
+            if isinstance(cmd, list):
+                cmd = " ".join(cmd)
+            mi = i.get("memory_info")
+            procs[int(i["pid"])] = ProcInfo(
+                pid=int(i["pid"]),
+                ppid=int(i.get("ppid") or 0),
+                name=str(i.get("name") or "?"),
+                exe=str(i.get("exe") or ""),
+                username=str(i.get("username") or ""),
+                cmdline=str(cmd)[:500],
+                create_time=float(i.get("create_time") or 0),
+                cpu=float(i.get("cpu_percent") or 0.0),
+                mem_rss=int(getattr(mi, "rss", 0) or 0),
+                threads=int(i.get("num_threads") or 0),
+                status=str(i.get("status") or ""),
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        except Exception:
+            continue
+    return procs
+
+def collect_connections() -> list[dict]:
+    conns = []
+    kind_map = {1:"STREAM",2:"DGRAM"}
+    for c in safe(lambda: psutil.net_connections(kind="inet"), []) or []:
+        laddr = f"{c.laddr.ip}:{c.laddr.port}" if c.laddr else ""
+        raddr = f"{c.raddr.ip}:{c.raddr.port}" if c.raddr else ""
+        conns.append({
+            "fd": c.fd,
+            "family": str(c.family),
+            "type": kind_map.get(int(c.type), str(int(c.type))),
+            "laddr": laddr,
+            "lport": int(c.laddr.port) if c.laddr else 0,
+            "lip": c.laddr.ip if c.laddr else "",
+            "raddr": raddr,
+            "rport": int(c.raddr.port) if c.raddr else 0,
+            "rip": c.raddr.ip if c.raddr else "",
+            "status": c.status,
+            "pid": int(c.pid or 0),
+        })
+    return conns
+
+def collect_system() -> dict:
+    vm = psutil.virtual_memory()
+    sm = safe(psutil.swap_memory)
+    disks = []
+    for part in safe(lambda: psutil.disk_partitions(all=False), []) or []:
+        try:
+            u = psutil.disk_usage(part.mountpoint)
+            disks.append({"mount": part.mountpoint, "fs": part.fstype, "total": u.total, "used": u.used, "pct": u.percent})
+        except Exception:
+            pass
+    boot = dt.datetime.fromtimestamp(psutil.boot_time()).astimezone()
+    return {
+        "host": socket.gethostname(),
+        "user": safe(lambda: os.getlogin(), os.environ.get("USERNAME","?")),
+        "os": f"{platform.system()} {platform.release()} {platform.version()}",
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "admin": is_admin(),
+        "cpu_pct": psutil.cpu_percent(interval=0.2),
+        "cpu_count": psutil.cpu_count(logical=True),
+        "cpu_count_phys": psutil.cpu_count(logical=False),
+        "ram_total": vm.total,
+        "ram_used": vm.used,
+        "ram_pct": vm.percent,
+        "swap_pct": getattr(sm, "percent", None),
+        "boot": boot.strftime("%Y-%m-%d %H:%M:%S %z"),
+        "uptime_sec": int(time.time() - psutil.boot_time()),
+        "proc_count": len(psutil.pids()),
+        "disks": disks,
+        "local_ips": sorted([ip for ip in local_ips() if ip not in ("127.0.0.1","::1")]),
+    }
+
+def collect_listeners(conns: list[dict]) -> list[dict]:
+    out = []
+    seen = set()
+    for c in conns:
+        if c["status"] in ("LISTEN", "NONE") and c["lport"]:
+            key = (c["lip"], c["lport"], c["type"], c["pid"])
+            if key in seen: 
+                continue
+            seen.add(key)
+            out.append(c)
+    return sorted(out, key=lambda x:(x["lport"], x["pid"]))
+
+def collect_remote(conns: list[dict]) -> list[dict]:
+    out = []
+    for c in conns:
+        if c["status"] == "ESTABLISHED" and c["rip"] and c["rport"]:
+            if c["rip"] in ("127.0.0.1","::1"):
+                continue
+            out.append(c)
+    return out
+
+
+# ---------------------------- analysis / diff ----------------------------
+
+SUSPICIOUS_NAME_RE = re.compile(r"(mimikatz|nc\.exe|ncat|netcat|powersploit|cobalt|meterpreter|rubeus|lazagne|psexec)", re.I)
+SUSPICIOUS_CMD_RE = re.compile(r"(invoke-mimikatz|downloadstring|frombase64string|-enc\s+[A-Za-z0-9+/=]{20,}|iex\s*\(|bitsadmin\s+/transfer|reg\s+add\s+.*\\run\b|schtasks\s+/create|vssadmin\s+delete\s+shadows|wmic\s+shadowcopy\s+delete)", re.I)
+LOLBINS = {"powershell.exe","pwsh.exe","cmd.exe","wscript.exe","cscript.exe","mshta.exe","rundll32.exe","regsvr32.exe","certutil.exe","bitsadmin.exe","wmic.exe","net.exe","net1.exe","sc.exe"}
+
+def diff_snapshots(prev, cur):
+    prev_ids = set(prev.keys()); cur_ids = set(cur.keys())
+    return {"new": [cur[pid] for pid in sorted(cur_ids - prev_ids)], "gone": [prev[pid] for pid in sorted(prev_ids - cur_ids)]}
+
+def diff_listeners(prev, cur):
+    key = lambda c: (c.get("lip"), c.get("lport"), c.get("type"), c.get("pid"))
+    prevk = {key(c) for c in prev}
+    return [c for c in cur if key(c) not in prevk]
+
+def diff_remotes(prev, cur):
+    key = lambda c: (c.get("rip"), c.get("rport"), c.get("pid"))
+    prevk = {key(c) for c in prev}
+    return [c for c in cur if key(c) not in prevk]
+
+def score_events(new_procs, new_listeners, new_remotes, all_procs):
+    evs = []; t = ts()
+    for p in new_procs:
+        base = p.name.lower(); sev = "info"; reasons = []
+        if SUSPICIOUS_NAME_RE.search(p.name) or SUSPICIOUS_NAME_RE.search(p.cmdline):
+            sev = "critical"; reasons.append("suspicious-name")
+        if SUSPICIOUS_CMD_RE.search(p.cmdline):
+            sev = "critical"; reasons.append("suspicious-cmdline")
+        if base in LOLBINS and len(p.cmdline) > 80:
+            if sev != "critical": sev = "high"
+            reasons.append("lolbin-long-cmd")
+        parent = all_procs.get(p.ppid)
+        if parent:
+            pn = parent.name.lower()
+            if pn in {"winword.exe","excel.exe","powerpnt.exe","outlook.exe"} and base in LOLBINS:
+                sev = "critical"; reasons.append("office-spawned-lolbin")
+            if pn in {"wscript.exe","cscript.exe","mshta.exe"} and base in LOLBINS:
+                if sev != "critical": sev = "high"
+                reasons.append("script-spawned-lolbin")
+        if p.exe == "" and base not in {"system","registry","memory compression"}:
+            if sev == "info": sev = "low"
+            reasons.append("no-exe-path")
+        detail = "ppid=%s user=%s exe=%s" % (p.ppid, p.username or "?", p.exe or "?")
+        if p.cmdline: detail += " cmd=" + p.cmdline[:220]
+        if reasons: detail += " reasons=" + ",".join(reasons)
+        evs.append({"t":t,"kind":"process_new","severity":sev,"title":"NEW PROCESS %s (pid %s)" % (p.name, p.pid),"detail":detail,
+                    "meta":{"pid":p.pid,"ppid":p.ppid,"name":p.name,"exe":p.exe,"reasons":reasons}})
+    for c in new_listeners:
+        proc = all_procs.get(c["pid"]); pname = proc.name if proc else "?"
+        lip = c.get("lip","")
+        sev = "low" if lip.startswith("127.") or lip in ("::1","") else "medium"
+        if c["lport"] in {3389,445,135,5985,5986}: sev = "high"
+        evs.append({"t":t,"kind":"listen_new","severity":sev,"title":"NEW LISTENER %s:%s/%s" % (lip,c['lport'],c['type']),
+                    "detail":"pid=%s proc=%s status=%s" % (c['pid'],pname,c['status']), "meta":c})
+    for c in new_remotes:
+        proc = all_procs.get(c["pid"]); pname = proc.name if proc else "?"
+        rip = c.get("rip",""); sev = "info"; reasons = []
+        if is_public_ip(rip): sev = "low"; reasons.append("public-remote")
+        if c.get("rport") in {4444,1337,6667,9001,31337}: sev = "high"; reasons.append("suspicious-port")
+        detail = "pid=%s local=%s status=%s" % (c['pid'], c['laddr'], c['status'])
+        if reasons: detail += " reasons=" + ",".join(reasons)
+        evs.append({"t":t,"kind":"conn_new","severity":sev,"title":"NEW CONNECTION %s -> %s:%s" % (pname,rip,c['rport']), "detail":detail,"meta":c})
+    return evs
+
+def top_processes(procs, n=12):
+    return sorted(procs.values(), key=lambda p: (p.cpu, p.mem_rss), reverse=True)[:n]
+
+def build_summary(sysinfo, procs, conns, events):
+    remotes = collect_remote(conns)
+    public = [c for c in remotes if is_public_ip(c.get("rip",""))]
+    by_remote = Counter((c.get("rip"), c.get("rport")) for c in public)
+    top_rem = [{"ip":ip,"port":port,"count":cnt} for (ip,port),cnt in by_remote.most_common(10)]
+    return {"t":ts(),"host":sysinfo["host"],"cpu_pct":sysinfo["cpu_pct"],"ram_pct":sysinfo["ram_pct"],
+            "proc_count":len(procs),"conn_count":len(conns),
+            "established":len([c for c in conns if c["status"]=="ESTABLISHED"]),
+            "listen":len([c for c in conns if c["status"]=="LISTEN"]),
+            "public_remotes":len(public),"top_remote":top_rem,"events":len(events),
+            "high_events":len([e for e in events if e["severity"] in ("high","critical")])}
+
+# ---------------------------- ollama brain ----------------------------
+
+def ollama_generate(prompt, model="qwen2.5:0.5b", timeout=90):
+    payload = {"model": model, "prompt": prompt, "stream": False, "options": {"temperature": 0.2, "num_predict": 450}}
+    req = urllib.request.Request("http://127.0.0.1:11434/api/generate",
+        data=json.dumps(payload).encode("utf-8"), headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", errors="ignore"))
+    return (data.get("response") or "").strip()
+
+def ask_brain(question, context, model):
+    ctx = json.dumps(context, ensure_ascii=False)[:12000]
+    prompt = ("Sen MACHINE adinda yerel bir sistem gozlem zeka modulunsun.\n"
+              "Gorevin: SADECE verilen telemetriye dayanarak cevap vermek. Uydurma.\n"
+              "Kisa, net, teknik Turkce konus. Risk varsa acikca soyle. Kaniti (pid, isim, ip, port) goster.\n\n"
+              "TELEMETRI:\n" + ctx + "\n\nSORU:\n" + str(question) + "\n\nCEVAP:")
+    return ollama_generate(prompt, model=model)
+
+# ---------------------------- rendering ----------------------------
+
+SEV_COLOR = {"info":"dim","low":"cyan","medium":"yellow","high":"red","critical":"bold red"}
+
+def render(sysinfo, procs, conns, events, summary, recent_events, model_name, started_at):
+    if not RICH:
+        print(json.dumps(summary, ensure_ascii=False))
+        return None
+    layout = Layout()
+    layout.split_column(
+        Layout(name="top", size=9),
+        Layout(name="mid", ratio=1),
+        Layout(name="bottom", size=12),
+    )
+    layout["mid"].split_row(Layout(name="procs", ratio=2), Layout(name="net", ratio=2), Layout(name="events", ratio=2))
+
+    # top
+    adm = "ADMIN" if sysinfo.get("admin") else "USER"
+    up = int(sysinfo.get("uptime_sec",0)); uph = up//3600; upm=(up%3600)//60
+    t = Table.grid(expand=True)
+    t.add_column(ratio=1); t.add_column(ratio=1); t.add_column(ratio=1); t.add_column(ratio=1)
+    t.add_row(f"[bold white]MACHINE NODE[/]  [dim]{sysinfo.get('host')}[/]", f"[dim]OS[/] {sysinfo.get('os','')[:48]}", f"[dim]USER[/] {sysinfo.get('user')} ({adm})", f"[dim]TIME[/] {short_ts()}")
+    t.add_row(f"[dim]CPU[/] {sysinfo.get('cpu_pct',0):5.1f}%  [dim]cores[/] {sysinfo.get('cpu_count')}", f"[dim]RAM[/] {sysinfo.get('ram_pct',0):5.1f}%  ({human_bytes(sysinfo.get('ram_used'))}/{human_bytes(sysinfo.get('ram_total'))})", f"[dim]BOOT[/] {sysinfo.get('boot','')[:19]}  [dim]UP[/] {uph}h{upm:02d}m", f"[dim]MODEL[/] {model_name}")
+    t.add_row(f"[dim]PROCS[/] {summary['proc_count']}", f"[dim]CONNS[/] {summary['conn_count']}  [dim]EST[/] {summary['established']}  [dim]LISTEN[/] {summary['listen']}", f"[dim]PUBLIC REMOTES[/] {summary['public_remotes']}", f"[dim]EVENTS[/] {summary['events']}  [dim]HIGH[/] [red]{summary['high_events']}[/]")
+    caps = "caps: process+net+cpu+ram+disk+dns/userland  [yellow]no-admin[/]=no kernel driver/ETW-kernel" if not sysinfo.get("admin") else "caps: admin"
+    t.add_row(f"[dim]{caps}[/]", "", "", f"[dim]DB[/] {DB_PATH.name}")
+    layout["top"].update(Panel(t, title="[bold cyan]THE MACHINE / LOCAL NODE[/]", border_style="cyan", box=box.ROUNDED))
+
+    # procs
+    pt = Table(expand=True, box=box.SIMPLE, show_edge=False, pad_edge=False)
+    pt.add_column("PID", justify="right", style="dim", width=6)
+    pt.add_column("NAME", style="white", no_wrap=True)
+    pt.add_column("CPU%", justify="right", width=6)
+    pt.add_column("RAM", justify="right", width=8)
+    pt.add_column("USER", style="dim", no_wrap=True)
+    for p in top_processes(procs, 18):
+        cpu_s = f"{p.cpu:4.1f}"
+        style = "red" if p.cpu > 50 else ("yellow" if p.cpu > 20 else "")
+        pt.add_row(str(p.pid), p.name[:22], cpu_s, human_bytes(p.mem_rss), (p.username or "")[-18:], style=style)
+    layout["procs"].update(Panel(pt, title="TOP PROCESSES (CPU/RAM)", border_style="white", box=box.ROUNDED))
+
+    # net
+    nt = Table(expand=True, box=box.SIMPLE, show_edge=False, pad_edge=False)
+    nt.add_column("LPORT", justify="right", width=6, style="dim")
+    nt.add_column("REMOTE", no_wrap=True)
+    nt.add_column("ST", width=11, style="dim")
+    nt.add_column("PID", justify="right", width=6, style="dim")
+    nt.add_column("PROC", no_wrap=True)
+    # show listeners + public established
+    remotes = collect_remote(conns)
+    public = [c for c in remotes if is_public_ip(c.get("rip",""))]
+    rows = []
+    for c in sorted(collect_listeners(conns), key=lambda x:x["lport"])[:10]:
+        pname = procs.get(c["pid"]).name if c["pid"] in procs else "?"
+        rows.append((str(c["lport"]), f"*:{c['lport']}", c["status"], str(c["pid"]), pname))
+    for c in public[:10]:
+        pname = procs.get(c["pid"]).name if c["pid"] in procs else "?"
+        rows.append((str(c.get("lport","")), f"{c.get('rip')}:{c.get('rport')}", "ESTAB", str(c["pid"]), pname))
+    for r in rows[:18]:
+        nt.add_row(*r)
+    layout["net"].update(Panel(nt, title="LISTENERS / PUBLIC CONNECTIONS", border_style="white", box=box.ROUNDED))
+
+    # events
+    et = Table(expand=True, box=box.SIMPLE, show_edge=False, pad_edge=False)
+    et.add_column("T", width=8, style="dim")
+    et.add_column("SEV", width=8)
+    et.add_column("EVENT", no_wrap=False)
+    for e in list(recent_events)[-18:]:
+        sev = e.get("severity","info")
+        color = SEV_COLOR.get(sev, "dim")
+        et.add_row(e.get("t","")[-8:], f"[{color}]{sev.upper()}[/]", e.get("title","")[:70])
+    if not recent_events:
+        et.add_row("--:--:--", "[dim]INFO[/]", "No new events. Monitoring...")
+    layout["events"].update(Panel(et, title="EVENT STREAM (new since last scan)", border_style="white", box=box.ROUNDED))
+
+    # bottom
+    bt = Table(expand=True, box=box.SIMPLE, show_edge=False, pad_edge=False)
+    bt.add_column("TIME", width=8, style="dim")
+    bt.add_column("SEV", width=8)
+    bt.add_column("DETAIL")
+    # show last high-signal events from DB-ish recent events buffer
+    highs = [e for e in recent_events if e.get("severity") in ("high","critical","medium")]
+    show = highs[-6:] if highs else list(recent_events)[-6:]
+    for e in show:
+        sev = e.get("severity","info"); color = SEV_COLOR.get(sev,"dim")
+        bt.add_row(e.get("t","")[-8:], f"[{color}]{sev.upper()}[/]", (e.get("detail") or e.get("title",""))[:180])
+    if not show:
+        bt.add_row(short_ts(), "[dim]INFO[/]", "Baseline alindi. Yeni process / port / dis baglanti olursa burada gorunecek.")
+    layout["bottom"].update(Panel(bt, title="DETAIL / ALERTS", border_style="red" if summary["high_events"] else "white", box=box.ROUNDED))
+    return layout
+
+# ---------------------------- commands ----------------------------
+
+def snapshot_once(model_name="qwen2.5:0.5b"):
+    con = db()
+    sysinfo = collect_system()
+    procs = collect_processes()
+    conns = collect_connections()
+    listeners = collect_listeners(conns)
+    remotes = collect_remote(conns)
+    summary = build_summary(sysinfo, procs, conns, [])
+    store_snapshot(con, summary)
+    return {"sysinfo":sysinfo,"procs":procs,"conns":conns,"listeners":listeners,"remotes":remotes,"summary":summary}
+
+def print_scan_report(snap, recent_events=None):
+    recent_events = recent_events or []
+    sysinfo=snap["sysinfo"]; procs=snap["procs"]; conns=snap["conns"]; summary=snap["summary"]
+    if RICH:
+        console.print(render(sysinfo, procs, conns, recent_events, summary, recent_events, "(scan)", time.time()))
+    else:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+def cmd_scan(args):
+    snap = snapshot_once()
+    print_scan_report(snap, [])
+    # also print top public remotes
+    if RICH:
+        pub = [c for c in collect_remote(snap["conns"]) if is_public_ip(c.get("rip",""))]
+        if pub:
+            t = Table(title="Public remote connections", box=box.SIMPLE)
+            t.add_column("PID"); t.add_column("PROC"); t.add_column("LOCAL"); t.add_column("REMOTE"); t.add_column("STATUS")
+            for c in pub[:30]:
+                pname = snap["procs"].get(c["pid"]).name if c["pid"] in snap["procs"] else "?"
+                t.add_row(str(c["pid"]), pname, c["laddr"], c["raddr"], c["status"])
+            console.print(t)
+
+def cmd_ask(args):
+    snap = snapshot_once()
+    # build compact context
+    top = [{"pid":p.pid,"name":p.name,"cpu":p.cpu,"mem_mb":round(p.mem_rss/1048576,1),"user":p.username,"exe":p.exe} for p in top_processes(snap["procs"], 15)]
+    pub = []
+    for c in collect_remote(snap["conns"]):
+        if is_public_ip(c.get("rip","")):
+            proc = snap["procs"].get(c["pid"])
+            pub.append({"pid":c["pid"],"proc":proc.name if proc else "?","remote":c["raddr"],"local":c["laddr"]})
+    ctx = {"system":snap["summary"], "top_processes":top, "public_connections":pub[:40],
+           "listeners":[{"port":c["lport"],"ip":c["lip"],"pid":c["pid"],"proc":(snap["procs"].get(c["pid"]).name if c["pid"] in snap["procs"] else "?")} for c in snap["listeners"][:40]]}
+    question = " ".join(args.question) if args.question else "Bu sistemde su an dikkat cekici veya riskli ne var? Kisa rapor ver."
+    model = args.model
+    if RICH: console.print(f"[dim]Model:[/] {model}  [dim]Soru:[/] {question}")
+    try:
+        ans = ask_brain(question, ctx, model)
+    except Exception as e:
+        ans = f"Ollama cevap veremedi: {e}"
+    if RICH:
+        console.print(Panel(ans or "(bos cevap)", title="MACHINE / ANSWER", border_style="cyan"))
+    else:
+        print(ans)
+
+def cmd_watch(args):
+    con = db()
+    model = args.model
+    interval = max(2, int(args.interval))
+    prev_procs = {}
+    prev_listeners = []
+    prev_remotes = []
+    recent_events = []
+    started = time.time()
+    if RICH:
+        console.print("[bold cyan]MACHINE NODE[/] basladi. Ctrl+C ile durdur. [dim]Bu bir gozlem katmanidir; kernel driver yok (admin degil).[/]")
+    try:
+        while True:
+            sysinfo = collect_system()
+            procs = collect_processes()
+            conns = collect_connections()
+            listeners = collect_listeners(conns)
+            remotes = collect_remote(conns)
+
+            newp = diff_snapshots(prev_procs, procs)["new"] if prev_procs else []
+            newl = diff_listeners(prev_listeners, listeners) if prev_listeners else []
+            newr = diff_remotes(prev_remotes, remotes) if prev_remotes else []
+            events = score_events(newp, newl, newr, procs) if prev_procs else []
+            for e in events:
+                recent_events.append(e)
+            recent_events = recent_events[-200:]
+            store_events(con, events)
+            summary = build_summary(sysinfo, procs, conns, events)
+            store_snapshot(con, summary)
+
+            if RICH:
+                console.clear()
+                console.print(render(sysinfo, procs, conns, events, summary, recent_events, model, started))
+            else:
+                print(json.dumps(summary, ensure_ascii=False))
+
+            prev_procs, prev_listeners, prev_remotes = procs, listeners, remotes
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if RICH: console.print("\n[dim]MACHINE NODE durduruldu.[/]")
+
+# ---------------------------- HTTP API (on yuz koprusu) ----------------------------
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+NODE_STATE = {"t": None, "summary": None, "top": [], "listeners": [], "events": [], "ready": False, "baseline": True}
+NODE_LOCK = threading.Lock()
+
+def _node_worker(interval):
+    con = db()
+    prev_procs = {}; prev_listeners = []; prev_remotes = []; recent = []
+    while True:
+        try:
+            sysinfo = collect_system(); procs = collect_processes(); conns = collect_connections()
+            listeners = collect_listeners(conns); remotes = collect_remote(conns)
+            events = []
+            if prev_procs:
+                events = score_events(diff_snapshots(prev_procs, procs)["new"], diff_listeners(prev_listeners, listeners), diff_remotes(prev_remotes, remotes), procs)
+                recent.extend(events); recent = recent[-200:]
+                store_events(con, events)
+            summary = build_summary(sysinfo, procs, conns, events)
+            store_snapshot(con, summary)
+            top = [{"pid": p.pid, "name": p.name, "cpu": round(p.cpu, 1), "mem_mb": round(p.mem_rss / 1048576, 1)} for p in top_processes(procs, 12)]
+            with NODE_LOCK:
+                NODE_STATE.update({"t": ts(), "summary": summary, "top": top, "listeners": listeners[:60], "events": recent[-60:], "ready": True, "baseline": not prev_procs, "error": None})
+            prev_procs, prev_listeners, prev_remotes = procs, listeners, remotes
+        except Exception as e:
+            with NODE_LOCK:
+                NODE_STATE["error"] = str(e)
+        time.sleep(interval)
+
+class NodeHandler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            with NODE_LOCK:
+                self._json({"ok": True, "node": "MACHINE", "ready": NODE_STATE.get("ready")})
+        elif self.path.startswith("/api/state"):
+            with NODE_LOCK:
+                self._json(dict(NODE_STATE))
+        elif self.path.startswith("/api/events"):
+            with NODE_LOCK:
+                self._json({"events": NODE_STATE.get("events", [])})
+        elif self.path.startswith("/api/face"):
+            with FACE_LOCK:
+                self._json(dict(FACE_STATE))
+        elif self.path.startswith("/api/feed"):
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            last_seq = -1
+            try:
+                while True:
+                    with FACE_LOCK:
+                        data, seq = FACE_JPEG.get("data"), FACE_JPEG.get("seq", 0)
+                    if data and seq != last_seq:
+                        last_seq = seq
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data + b"\r\n")
+                        self.wfile.flush()
+                    time.sleep(0.03)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        else:
+            self._json({"error": "not found"}, 404)
+    def do_POST(self):
+        if not self.path.startswith("/api/action"):
+            self._json({"error": "not found"}, 404)
+            return
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode() or "{}")
+            pid = int(body.get("pid")); act = str(body.get("action") or "")
+            p = psutil.Process(pid); name = p.name()
+            if act == "suspend": p.suspend()
+            elif act == "resume": p.resume()
+            elif act == "terminate": p.terminate()
+            elif act == "kill": p.kill()
+            else:
+                self._json({"error": "bilinmeyen action"}, 400)
+                return
+            self._json({"ok": True, "pid": pid, "action": act, "name": name})
+        except Exception as e:
+            self._json({"error": str(e)}, 400)
+
+def cmd_serve(args):
+    worker = threading.Thread(target=_node_worker, args=(max(2, int(args.interval)),), daemon=True)
+    worker.start()
+    face_worker = threading.Thread(target=_face_worker, daemon=True)
+    face_worker.start()
+    srv = ThreadingHTTPServer(("127.0.0.1", int(args.port)), NodeHandler)
+    print(f"MACHINE NODE API http://127.0.0.1:{args.port} adresinde dinliyor (Ctrl+C ile durdur)")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nMACHINE NODE API durduruldu.")
+
+# ---------------------------- face telemetry (MediaPipe) ----------------------------
+
+FACE_MODEL = Path(__file__).resolve().parent / "models" / "face_landmarker.task"
+ADMIN_TEMPLATE_PATH = Path(__file__).resolve().parent / "admin_template.json"
+FACE_STATE = {"available": False, "reason": "baslatilmadi", "faces": [], "landmarks": [], "fps": 0, "t": None, "admin_enrolled": False}
+FACE_LOCK = threading.Lock()
+FACE_JPEG = {"data": None, "seq": 0}
+
+def _face_fail(reason):
+    with FACE_LOCK:
+        FACE_STATE.update({"available": False, "reason": reason, "faces": [], "landmarks": [], "t": ts()})
+
+def _bs_scores(cats):
+    out = {}
+    try:
+        for c in cats:
+            out[c.category_name] = float(c.score)
+    except Exception:
+        pass
+    return out
+
+FACE_RATIO_IDS = [33, 133, 362, 263, 168, 1, 94, 10, 105, 336, 55, 285]
+
+def _face_print(lm):
+    import math as _m
+    pts = [(p.x, p.y) for p in lm]
+    base = max(1e-6, _m.hypot(pts[33][0] - pts[263][0], pts[33][1] - pts[263][1]))
+    sel = [pts[i] for i in FACE_RATIO_IDS]
+    vec = []
+    for a in range(len(sel)):
+        for b in range(a + 1, len(sel)):
+            d = _m.hypot(sel[a][0] - sel[b][0], sel[a][1] - sel[b][1]) / base
+            vec.append(round(d, 5))
+    return vec
+
+def _print_dist(a, b):
+    n = min(len(a), len(b))
+    if n == 0:
+        return 9.99
+    s = 0.0
+    for i in range(n):
+        d = a[i] - b[i]
+        s += d * d
+    return (s / n) ** 0.5
+
+def _face_worker():
+    try:
+        import cv2
+        import mediapipe as mp
+        from mediapipe.tasks.python import vision
+        from mediapipe.tasks.python.core.base_options import BaseOptions
+    except Exception as e:
+        _face_fail(f"kutuphane yok: {e}")
+        return
+    if not FACE_MODEL.exists():
+        _face_fail("model dosyasi yok: models/face_landmarker.task")
+        return
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        _face_fail("kamera acilamadi (0)")
+        return
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    try:
+        opts = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(FACE_MODEL)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=1,
+            output_face_blendshapes=True,
+            output_facial_transformation_matrixes=True,
+        )
+        landmarker = vision.FaceLandmarker.create_from_options(opts)
+    except Exception as e:
+        cap.release()
+        _face_fail(f"landmarker acilamadi: {e}")
+        return
+    import math as _math
+    admin_print = None
+    try:
+        if ADMIN_TEMPLATE_PATH.exists():
+            admin_print = json.loads(ADMIN_TEMPLATE_PATH.read_text(encoding="utf-8")).get("print")
+    except Exception:
+        admin_print = None
+    enroll_buf = []
+    last_ms = 0
+    fps_ema = 0.0
+    track_seq = 0
+    first_seen = ts()
+    last_present_t = 0.0
+    blinks = []
+    prev_blink = False
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            time.sleep(0.05)
+            continue
+        t0 = time.time()
+        now_ms = int(t0 * 1000)
+        last_ms = max(last_ms + 1, now_ms)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        faces = []
+        landmarks_ds = []
+        res = None
+        try:
+            mp_img = mp.Image(mp.ImageFormat.SRGB, rgb)
+            res = landmarker.detect_for_video(mp_img, last_ms)
+        except Exception:
+            res = None
+        if res is not None and getattr(res, "face_landmarks", None):
+            lm = res.face_landmarks[0]
+            xs = [p.x for p in lm]; ys = [p.y for p in lm]
+            x0 = clamp01(min(xs)); x1 = clamp01(max(xs)); y0 = clamp01(min(ys)); y1 = clamp01(max(ys))
+            if t0 - last_present_t > 4.0:
+                track_seq += 1
+                first_seen = ts()
+                blinks = []
+                prev_blink = False
+            last_present_t = t0
+            bs = _bs_scores(res.face_blendshapes[0]) if getattr(res, "face_blendshapes", None) else {}
+            blink_now = max(bs.get("eyeBlinkLeft", 0.0), bs.get("eyeBlinkRight", 0.0)) > 0.5
+            if blink_now and not prev_blink:
+                blinks.append(t0)
+            prev_blink = blink_now
+            blinks = [b for b in blinks if t0 - b < 60.0]
+            yaw = pitch = roll = 0.0
+            try:
+                mats = getattr(res, "facial_transformation_matrixes", None) or getattr(res, "facial_transformation_matrices", None)
+                m = mats[0]
+                yaw = _math.degrees(_math.atan2(m[2][0], m[2][2]))
+                pitch = _math.degrees(_math.atan2(-m[2][1], m[2][2]))
+                roll = _math.degrees(_math.atan2(m[1][0], m[0][0]))
+            except Exception:
+                pass
+            up = (bs.get("eyeLookUpLeft", 0) + bs.get("eyeLookUpRight", 0)) / 2
+            down = (bs.get("eyeLookDownLeft", 0) + bs.get("eyeLookDownRight", 0)) / 2
+            left_g = (bs.get("eyeLookOutLeft", 0) + bs.get("eyeLookInRight", 0)) / 2
+            right_g = (bs.get("eyeLookInLeft", 0) + bs.get("eyeLookOutRight", 0)) / 2
+            gaze_map = {"UP": up, "DOWN": down, "LEFT": left_g, "RIGHT": right_g}
+            gaze = max(gaze_map, key=gaze_map.get) if max(gaze_map.values()) > 0.3 else "CENTER"
+            smile = (bs.get("mouthSmileLeft", 0) + bs.get("mouthSmileRight", 0)) / 2
+            if bs.get("jawOpen", 0) > 0.55:
+                expr = "OPEN"
+            elif bs.get("browInnerUp", 0) > 0.5:
+                expr = "CONCERNED"
+            elif smile > 0.45:
+                expr = "SMILING"
+            elif bs.get("browOuterUpLeft", 0) > 0.4 or bs.get("browOuterUpRight", 0) > 0.4:
+                expr = "ALERT"
+            else:
+                expr = "NEUTRAL"
+            vec = _face_print(lm)
+            just_enrolled = False
+            if admin_print is None:
+                enroll_buf.append(vec)
+                if len(enroll_buf) >= 15:
+                    admin_print = [round(sorted(col)[len(col) // 2], 5) for col in zip(*enroll_buf)]
+                    just_enrolled = True
+                    role = "ADMIN"
+                    match_dist = 0.0
+                    try:
+                        ADMIN_TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                        ADMIN_TEMPLATE_PATH.write_text(json.dumps({"print": admin_print, "enrolled_at": ts(), "version": 2}), encoding="utf-8")
+                    except Exception:
+                        pass
+                else:
+                    role = "ENROLLING"
+                    match_dist = 0.0
+            else:
+                match_dist = _print_dist(vec, admin_print)
+                role = "ADMIN" if match_dist < 0.12 else "UNKNOWN"
+            faces = [{
+                "x": round(x0, 4), "y": round(y0, 4), "w": round(x1 - x0, 4), "h": round(y1 - y0, 4),
+                "role": role, "match_dist": round(match_dist, 4), "just_enrolled": just_enrolled,
+                "yaw": round(yaw, 1), "pitch": round(pitch, 1), "roll": round(roll, 1),
+                "gaze": gaze, "expression": expr,
+                "jaw": round(bs.get("jawOpen", 0.0), 3), "smile": round(smile, 3),
+                "blink_rate": len(blinks),
+                "track_id": f"TRK-{track_seq:04d}", "first_seen": first_seen,
+            }]
+            landmarks_ds = [[round(lm[i].x, 4), round(lm[i].y, 4)] for i in range(0, len(lm), 6)]
+        dt = time.time() - t0
+        if dt > 0:
+            fps_ema = fps_ema * 0.9 + (1.0 / dt) * 0.1
+        ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        with FACE_LOCK:
+            FACE_STATE.update({"available": True, "reason": "", "faces": faces, "landmarks": landmarks_ds, "fps": round(min(fps_ema, 120.0), 1), "t": ts(), "admin_enrolled": admin_print is not None})
+            if ok2:
+                FACE_JPEG["data"] = buf.tobytes()
+                FACE_JPEG["seq"] += 1
+        if dt < 0.033:
+            time.sleep(0.033 - dt)
+
+def clamp01(v):
+    return 0.0 if v < 0.0 else 1.0 if v > 1.0 else float(v)
+
+def cmd_events(args):
+    con = db()
+    rows = con.execute("SELECT t, severity, kind, title, detail FROM events ORDER BY id DESC LIMIT ?", (args.limit,)).fetchall()
+    if RICH:
+        t = Table(title=f"Son {len(rows)} olay", box=box.SIMPLE)
+        t.add_column("T"); t.add_column("SEV"); t.add_column("KIND"); t.add_column("TITLE"); t.add_column("DETAIL")
+        for r in reversed(rows):
+            color = SEV_COLOR.get(r[1],"dim")
+            t.add_row(r[0][-19:], f"[{color}]{r[1]}[/]", r[2], r[3][:60], (r[4] or "")[:120])
+        console.print(t)
+    else:
+        for r in rows: print(r)
+
+def main():
+    ap = argparse.ArgumentParser(prog="machine_node", description="MACHINE - local system intelligence node")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_scan = sub.add_parser("scan", help="Tek seferlik sistem taramasi")
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_watch = sub.add_parser("watch", help="Canli izleme (terminal dashboard)")
+    p_watch.add_argument("--interval", type=int, default=4)
+    p_watch.add_argument("--model", default="qwen2.5:0.5b")
+    p_watch.set_defaults(func=cmd_watch)
+
+    p_ask = sub.add_parser("ask", help="Telemetri uzerinden soru sor (Ollama)")
+    p_ask.add_argument("question", nargs="*")
+    p_ask.add_argument("--model", default="qwen2.5:0.5b")
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_ev = sub.add_parser("events", help="Kayitli olaylari goster")
+    p_ev.add_argument("--limit", type=int, default=40)
+    p_ev.set_defaults(func=cmd_events)
+
+    p_serve = sub.add_parser("serve", help="Yerel JSON API (on yuz koprusu)")
+    p_serve.add_argument("--port", type=int, default=8798)
+    p_serve.add_argument("--interval", type=int, default=4)
+    p_serve.set_defaults(func=cmd_serve)
+
+    args = ap.parse_args()
+    if not getattr(args, "cmd", None):
+        # default: scan
+        args.func = cmd_scan
+    args.func(args)
+
+if __name__ == "__main__":
+    main()

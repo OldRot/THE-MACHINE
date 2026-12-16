@@ -1,0 +1,5 @@
+psutil
+rich
+mediapipe
+opencv-python-headless
+pywebview
