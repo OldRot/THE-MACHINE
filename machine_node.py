@@ -877,7 +877,7 @@ class NodeHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/audit"):
             self._json({"actions": list_actions(int(qs.get("limit", ["50"])[0]))})
         elif self.path.startswith("/api/admin_status"):
-            self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE)})
+            self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE), "data": str(DATA), "db": str(DB_PATH)})
         elif self.path.startswith("/api/health"):
             last = {}
             try:
