@@ -865,7 +865,7 @@ class NodeHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/admin_status"):
             self._json({"is_admin": is_admin(), "pid": os.getpid(), "exe": sys.executable, "cwd": str(BASE)})
         elif self.path.startswith("/api/health"):
-            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "t": ts()})
+            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "t": ts()})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
         elif self.path.startswith("/api/rules"):
@@ -983,6 +983,7 @@ def cmd_serve(args):
     face_worker.start()
     etw_worker = threading.Thread(target=_etw_worker, daemon=True)
     etw_worker.start()
+    log_line(f"startup v={VERSION} pid={os.getpid()} port={args.port} admin={is_admin()}")
     srv = ThreadingHTTPServer(("127.0.0.1", int(args.port)), NodeHandler)
     print(f"MACHINE NODE API http://127.0.0.1:{args.port} adresinde dinliyor (Ctrl+C ile durdur)")
     try:
