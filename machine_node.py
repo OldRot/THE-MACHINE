@@ -753,6 +753,7 @@ def _node_worker(interval):
                     "t": ts(), "version": VERSION, "uptime_s": int(time.time()-START_TS),
                     "summary": summary, "top": top, "processes": top,
                     "proc_count": len(procs),
+                    "rules_count": len(load_rules()),
                     "listeners": listeners[:60], "remotes_public": [r for r in remotes if is_public_ip(r.get("rip",""))][:30],
                     "foreground": fg, "startups": startups,
                     "events": recent[-60:], "ready": True, "baseline": not prev_procs, "error": None
