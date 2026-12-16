@@ -881,7 +881,8 @@ def _face_worker():
             vec = _face_print(lm, yaw)
             just_enrolled = False
             if admin_print is None:
-                enroll_buf.append(vec)
+                if abs(yaw) <= 12.0:
+                    enroll_buf.append(vec)
                 if len(enroll_buf) >= 15:
                     admin_print = [round(sorted(col)[len(col) // 2], 5) for col in zip(*enroll_buf)]
                     just_enrolled = True
@@ -897,7 +898,7 @@ def _face_worker():
                     match_dist = 0.0
             else:
                 match_dist = _print_dist(vec, admin_print)
-                role = "ADMIN" if match_dist < 0.12 else "UNKNOWN"
+                role = "ADMIN" if match_dist < 0.15 else "UNKNOWN"
             faces = [{
                 "x": round(x0, 4), "y": round(y0, 4), "w": round(x1 - x0, 4), "h": round(y1 - y0, 4),
                 "role": role, "match_dist": round(match_dist, 4), "just_enrolled": just_enrolled,
