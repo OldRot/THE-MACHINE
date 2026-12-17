@@ -1,0 +1,15 @@
+@echo off
+setlocal
+set "ROOT=%~dp0"
+set "EXE=%ROOT%dist\TheMachine\TheMachine.exe"
+if exist "%EXE%" (
+  start "" "%EXE%"
+  exit /b 0
+)
+where py >nul 2>nul
+if %errorlevel%==0 (
+  start "" /D "%ROOT%" py -3.15 "%ROOT%machine_app.py"
+  exit /b 0
+)
+echo TheMachine bulunamadi.
+pause
