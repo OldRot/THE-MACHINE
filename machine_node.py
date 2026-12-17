@@ -82,7 +82,7 @@ def log_line(msg: str):
         pass
 
 console = Console() if RICH else None
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 START_TS = time.time()
 
 # ---------------------------- utils ----------------------------
@@ -772,6 +772,17 @@ def _node_worker(interval):
             events = []
             if prev_procs:
                 events = score_events(diff_snapshots(prev_procs, procs)["new"], diff_listeners(prev_listeners, listeners), diff_remotes(prev_remotes, remotes), procs)
+                # drain ETW events (K0) into main stream
+                try:
+                    with ETW_LOCK:
+                        etw_batch = list(ETW_PENDING)
+                        ETW_PENDING.clear()
+                    if etw_batch:
+                        # keep only interesting ETW events for main feed (process/image)
+                        main_etw = [e for e in etw_batch if e.get("kind") in ("etw_processstart","etw_processstop","etw_imageload")]
+                        events.extend(main_etw[:50])
+                except Exception:
+                    pass
                 try:
                     with FACE_LOCK:
                         f0 = (FACE_STATE.get("faces") or [None])[0]
@@ -804,50 +815,104 @@ def _node_worker(interval):
 
 # ---------------------------- ETW kernel sensor (K0) ----------------------------
 
-ETW_STATE = {"available": False, "reason": "baslatilmadi", "session": "THEMACHINE-K0", "recent": [], "count": 0}
+ETW_STATE = {"available": False, "reason": "baslatilmadi", "session": "THEMACHINE-K0", "recent": [], "count": 0, "last_t": None, "parsed": 0}
 ETW_LOCK = threading.Lock()
+ETW_PENDING = []  # drained by node worker into main event stream
+
+_ETW_RE = {
+    "pid": re.compile(r"\b(?:ProcessId|ProcessID|PID|UniqueProcessKey)\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)"),
+    "ppid": re.compile(r"\b(?:ParentId|ParentProcessID|PPID)\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)"),
+    "image": re.compile(r"\b(?:ImageName|ImageFileName|FileName|ProcessName)\s*[:=]\s*\"?([^\s\",;]+)\"?"),
+}
+
+def _etw_parse_line(kind: str, line: str) -> dict:
+    meta = {"raw_kind": kind}
+    for k, rx in _ETW_RE.items():
+        m = rx.search(line)
+        if m:
+            v = m.group(1)
+            if k in ("pid", "ppid"):
+                try:
+                    meta[k] = int(v, 16) if v.lower().startswith("0x") else int(v)
+                except Exception:
+                    meta[k] = v
+            else:
+                meta[k] = v.strip()
+    # fallback: first integer token as pid (best-effort)
+    if "pid" not in meta:
+        m = re.search(r"\bPID\s+(\d+)\b", line, re.I)
+        if m:
+            meta["pid"] = int(m.group(1))
+    sev = "info"
+    if kind == "ProcessStart":
+        sev = "low"
+    elif kind == "ImageLoad":
+        img = str(meta.get("image", "")).lower()
+        if img.endswith(('.tmp', '.dat')) or "\\temp\\" in img or "\\appdata\\local\\temp\\" in img:
+            sev = "medium"
+    title = kind
+    name = meta.get("image") or meta.get("pid") or "?"
+    if kind in ("ProcessStart", "ProcessStop"):
+        title = f"ETW {kind} {name}"
+    elif kind in ("ImageLoad", "ImageUnload"):
+        title = f"ETW {kind} {name}"
+    detail = line.strip()[:260]
+    return {"t": ts(), "kind": "etw_" + kind.lower(), "severity": sev, "title": title, "detail": detail, "meta": meta, "source": "etw"}
 
 def _etw_worker():
     sess = ETW_STATE["session"]
-    def fail(reason):
+    def set_state(**kw):
         with ETW_LOCK:
-            ETW_STATE.update({"available": False, "reason": reason})
+            ETW_STATE.update(kw)
     if not is_admin():
-        fail("admin gerekli: yukseltilmis terminalden baslat (Kernel-Process ETW oturumu)")
+        set_state(available=False, reason="admin gerekli: yukseltilmis terminalden baslat (Kernel-Process ETW oturumu)")
+        log_line("etw: admin yok, K0 pasif")
         return
-    subprocess.run(["logman", "stop", sess, "-ets"], capture_output=True)
-    r = subprocess.run(["logman", "create", "trace", sess, "-ow", "-p", "Microsoft-Windows-Kernel-Process", "0xFFFFFFFF", "-rt"], capture_output=True, text=True)
-    if r.returncode != 0:
-        r2 = subprocess.run(["logman", "create", "trace", sess, "-ow", "-p", "{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0CD16}", "0xFFFFFFFF", "-rt"], capture_output=True, text=True)
-        if r2.returncode != 0:
-            fail(f"logman oturumu acilamadi: {((r.stderr or '') + (r2.stderr or '')).strip()[:200]}")
-            return
-    with ETW_LOCK:
-        ETW_STATE.update({"available": True, "reason": ""})
-    try:
-        proc = subprocess.Popen(["tracerpt", "-rt", sess], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-    except Exception as e:
-        fail(f"tracerpt baslatilamadi: {e}")
-        return
-    interesting = ("ProcessStart", "ProcessStop", "ThreadStart", "ThreadStop", "ImageLoad", "ImageUnload")
-    try:
-        for line in proc.stdout:
-            kind = next((k for k in interesting if k in line), None)
-            if kind is None:
-                continue
-            ev = {"t": ts(), "kind": "etw_" + kind.lower(), "title": kind, "detail": line.strip()[:220]}
-            with ETW_LOCK:
-                ETW_STATE["recent"] = ([ev] + ETW_STATE["recent"])[:100]
-                ETW_STATE["count"] += 1
-    except Exception:
-        pass
-    finally:
+    backoff = 2
+    while True:
         try:
-            proc.terminate()
-        except Exception:
-            pass
-        subprocess.run(["logman", "stop", sess, "-ets"], capture_output=True)
-        fail("tracerpt akisi kapandi")
+            subprocess.run(["logman", "stop", sess, "-ets"], capture_output=True)
+            # clean orphan session name collisions best-effort
+            r = subprocess.run(["logman", "create", "trace", sess, "-ow", "-p", "Microsoft-Windows-Kernel-Process", "0xFFFFFFFF", "-rt"], capture_output=True, text=True)
+            if r.returncode != 0:
+                r2 = subprocess.run(["logman", "create", "trace", sess, "-ow", "-p", "{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0CD16}", "0xFFFFFFFF", "-rt"], capture_output=True, text=True)
+                if r2.returncode != 0:
+                    err = ((r.stderr or '') + ' ' + (r2.stderr or '')).strip()[:200]
+                    set_state(available=False, reason=f"logman oturumu acilamadi: {err}")
+                    log_line(f"etw: logman fail {err}")
+                    time.sleep(backoff); backoff = min(backoff * 2, 30)
+                    continue
+            set_state(available=True, reason="", last_t=ts())
+            log_line(f"etw: session active {sess}")
+            proc = subprocess.Popen(["tracerpt", "-rt", sess], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            interesting = ("ProcessStart", "ProcessStop", "ThreadStart", "ThreadStop", "ImageLoad", "ImageUnload")
+            for line in proc.stdout:
+                kind = next((k for k in interesting if k in line), None)
+                if kind is None:
+                    continue
+                ev = _etw_parse_line(kind, line)
+                with ETW_LOCK:
+                    ETW_STATE["recent"] = ([ev] + ETW_STATE["recent"])[:120]
+                    ETW_STATE["count"] += 1
+                    ETW_STATE["parsed"] = ETW_STATE.get("parsed", 0) + (1 if ev.get("meta") else 0)
+                    ETW_STATE["last_t"] = ev["t"]
+                    ETW_PENDING.append(ev)
+                    if len(ETW_PENDING) > 500:
+                        del ETW_PENDING[:len(ETW_PENDING)-500]
+            rc = proc.poll()
+            set_state(available=False, reason=f"tracerpt akisi kapandi (rc={rc})", last_t=ts())
+            log_line(f"etw: tracerpt ended rc={rc}")
+        except Exception as e:
+            set_state(available=False, reason=f"etw hata: {e}", last_t=ts())
+            log_line(f"etw: error {e}")
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            subprocess.run(["logman", "stop", sess, "-ets"], capture_output=True)
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 30)
 
 class NodeHandler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -888,7 +953,9 @@ class NodeHandler(BaseHTTPRequestHandler):
             face_ok = bool(FACE_STATE.get('available'))
             face_enrolled = bool(FACE_STATE.get('admin_enrolled'))
             face_reason = FACE_STATE.get('reason') or ''
-            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "face_available": face_ok, "face_admin_enrolled": face_enrolled, "face_reason": face_reason, "last_action": last, "t": ts()})
+            with ETW_LOCK:
+                etw = {"available": ETW_STATE.get("available"), "reason": ETW_STATE.get("reason"), "count": ETW_STATE.get("count"), "last_t": ETW_STATE.get("last_t"), "session": ETW_STATE.get("session")}
+            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "face_available": face_ok, "face_admin_enrolled": face_enrolled, "face_reason": face_reason, "etw": etw, "last_action": last, "t": ts()})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
         elif self.path.startswith("/api/rules"):
@@ -956,9 +1023,16 @@ class NodeHandler(BaseHTTPRequestHandler):
                 if is_admin():
                     self._json({"ok": True, "already_admin": True})
                     return
-                script = str(BASE / "machine_app.py")
-                params = f'"{script}"'
-                ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(BASE), 1)
+                if getattr(sys, "frozen", False):
+                    exe = sys.executable
+                    params = ""
+                    wd = str(Path(exe).parent)
+                else:
+                    exe = sys.executable
+                    params = f'"{str(BASE / "machine_app.py")}"'
+                    wd = str(BASE)
+                ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, wd, 1)
+                log_line(f"elevate requested exe={exe}")
                 self._json({"ok": True, "elevating": True})
             except Exception as e:
                 self._json({"error": str(e)}, 400)
@@ -1262,3 +1336,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
