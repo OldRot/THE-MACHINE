@@ -82,7 +82,7 @@ def log_line(msg: str):
         pass
 
 console = Console() if RICH else None
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 START_TS = time.time()
 
 # ---------------------------- utils ----------------------------
@@ -953,9 +953,14 @@ class NodeHandler(BaseHTTPRequestHandler):
             face_ok = bool(FACE_STATE.get('available'))
             face_enrolled = bool(FACE_STATE.get('admin_enrolled'))
             face_reason = FACE_STATE.get('reason') or ''
+            face_poses = []
+            try:
+                face_poses = list(_face_load_admin().keys())
+            except Exception:
+                pass
             with ETW_LOCK:
                 etw = {"available": ETW_STATE.get("available"), "reason": ETW_STATE.get("reason"), "count": ETW_STATE.get("count"), "last_t": ETW_STATE.get("last_t"), "session": ETW_STATE.get("session")}
-            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "face_available": face_ok, "face_admin_enrolled": face_enrolled, "face_reason": face_reason, "etw": etw, "last_action": last, "t": ts()})
+            self._json({"ok": True, "version": VERSION, "uptime_s": int(time.time()-START_TS), "is_admin": is_admin(), "pid": os.getpid(), "log": str(LOG_PATH), "data": str(DATA), "db": str(DB_PATH), "rules_count": len(load_rules()), "face_available": face_ok, "face_admin_enrolled": face_enrolled, "face_reason": face_reason, "face_poses": face_poses, "etw": etw, "last_action": last, "t": ts()})
         elif self.path.startswith("/api/autostart"):
             self._json(autostart_status())
         elif self.path.startswith("/api/rules"):
@@ -1092,9 +1097,11 @@ def cmd_serve(args):
 
 FACE_MODEL = RESOURCE_BASE / "models" / "face_landmarker.task"
 ADMIN_TEMPLATE_PATH = BASE / "admin_template.json"
-FACE_STATE = {"available": False, "reason": "baslatilmadi", "faces": [], "landmarks": [], "fps": 0, "t": None, "admin_enrolled": False}
+FACE_STATE = {"available": False, "reason": "baslatilmadi", "faces": [], "landmarks": [], "fps": 0, "t": None, "admin_enrolled": False, "liveness": None}
 FACE_LOCK = threading.Lock()
 FACE_JPEG = {"data": None, "seq": 0}
+FACE_PENDING = []  # unknown-face events (no image) drained by node worker
+FACE_MATCH_THRESHOLD = 0.15
 
 def _face_fail(reason):
     with FACE_LOCK:
@@ -1138,6 +1145,33 @@ def _print_dist(a, b):
         s += d * d
     return (s / n) ** 0.5
 
+def _face_load_admin():
+    # returns dict: {"front": [...], "left": [...], "right": [...]} (any subset)
+    if not ADMIN_TEMPLATE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(ADMIN_TEMPLATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if isinstance(data.get("prints"), dict):
+        return {k:v for k,v in data["prints"].items() if isinstance(v, list) and v}
+    if isinstance(data.get("print"), list):
+        return {"front": data["print"]}
+    return {}
+
+def _face_save_admin(prints: dict):
+    ADMIN_TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ADMIN_TEMPLATE_PATH.write_text(json.dumps({"prints": prints, "version": 3, "updated_at": ts()}, ensure_ascii=False), encoding="utf-8")
+
+def _face_match(vec, prints: dict):
+    best = 9.99
+    best_pose = None
+    for pose, ref in (prints or {}).items():
+        d = _print_dist(vec, ref)
+        if d < best:
+            best = d; best_pose = pose
+    return best, best_pose
+
 def _face_worker():
     try:
         import cv2
@@ -1170,13 +1204,8 @@ def _face_worker():
         _face_fail(f"landmarker acilamadi: {e}")
         return
     import math as _math
-    admin_print = None
-    try:
-        if ADMIN_TEMPLATE_PATH.exists():
-            admin_print = json.loads(ADMIN_TEMPLATE_PATH.read_text(encoding="utf-8")).get("print")
-    except Exception:
-        admin_print = None
-    enroll_buf = []
+    admin_prints = _face_load_admin()
+    enroll_buf = {"front": [], "left": [], "right": []}
     last_ms = 0
     fps_ema = 0.0
     track_seq = 0
@@ -1184,6 +1213,9 @@ def _face_worker():
     last_present_t = 0.0
     blinks = []
     prev_blink = False
+    motion_yaw = []
+    motion_pitch = []
+    last_unknown_event_t = 0.0
     while True:
         ok, frame = cap.read()
         if not ok:
@@ -1210,6 +1242,8 @@ def _face_worker():
                 first_seen = ts()
                 blinks = []
                 prev_blink = False
+                motion_yaw = []
+                motion_pitch = []
             last_present_t = t0
             bs = _bs_scores(res.face_blendshapes[0]) if getattr(res, "face_blendshapes", None) else {}
             blink_now = max(bs.get("eyeBlinkLeft", 0.0), bs.get("eyeBlinkRight", 0.0)) > 0.5
@@ -1226,6 +1260,13 @@ def _face_worker():
                 roll = _math.degrees(_math.atan2(m[1][0], m[0][0]))
             except Exception:
                 pass
+            motion_yaw.append(yaw); motion_pitch.append(pitch)
+            if len(motion_yaw) > 60: motion_yaw = motion_yaw[-60:]
+            if len(motion_pitch) > 60: motion_pitch = motion_pitch[-60:]
+            yaw_range = (max(motion_yaw)-min(motion_yaw)) if motion_yaw else 0.0
+            pitch_range = (max(motion_pitch)-min(motion_pitch)) if motion_pitch else 0.0
+            liveness_ok = (len(blinks) >= 1) or (yaw_range >= 4.0) or (pitch_range >= 3.0)
+            liveness = {"ok": bool(liveness_ok), "blinks_60s": len(blinks), "yaw_range": round(yaw_range,2), "pitch_range": round(pitch_range,2)}
             up = (bs.get("eyeLookUpLeft", 0) + bs.get("eyeLookUpRight", 0)) / 2
             down = (bs.get("eyeLookDownLeft", 0) + bs.get("eyeLookDownRight", 0)) / 2
             left_g = (bs.get("eyeLookOutLeft", 0) + bs.get("eyeLookInRight", 0)) / 2
@@ -1245,33 +1286,63 @@ def _face_worker():
                 expr = "NEUTRAL"
             vec = _face_print(lm, yaw)
             just_enrolled = False
-            if admin_print is None:
+            match_dist = 0.0
+            match_pose = None
+            if not admin_prints.get("front"):
                 if abs(yaw) <= 12.0:
-                    enroll_buf.append(vec)
-                if len(enroll_buf) >= 15:
-                    admin_print = [round(sorted(col)[len(col) // 2], 5) for col in zip(*enroll_buf)]
+                    enroll_buf["front"].append(vec)
+                if len(enroll_buf["front"]) >= 15:
+                    admin_prints["front"] = [round(sorted(col)[len(col) // 2], 5) for col in zip(*enroll_buf["front"])]
                     just_enrolled = True
                     role = "ADMIN"
                     match_dist = 0.0
+                    match_pose = "front"
                     try:
-                        ADMIN_TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-                        ADMIN_TEMPLATE_PATH.write_text(json.dumps({"print": admin_print, "enrolled_at": ts(), "version": 2}), encoding="utf-8")
+                        _face_save_admin(admin_prints)
                     except Exception:
                         pass
                 else:
                     role = "ENROLLING"
                     match_dist = 0.0
             else:
-                match_dist = _print_dist(vec, admin_print)
-                role = "ADMIN" if match_dist < 0.15 else "UNKNOWN"
+                match_dist, match_pose = _face_match(vec, admin_prints)
+                # opportunistic side-pose enrollment for existing admin (improves robustness)
+                if match_dist < (FACE_MATCH_THRESHOLD * 0.8) and liveness_ok:
+                    pose = "left" if yaw <= -18 else "right" if yaw >= 18 else None
+                    if pose and pose not in admin_prints:
+                        enroll_buf[pose].append(vec)
+                        if len(enroll_buf[pose]) >= 10:
+                            admin_prints[pose] = [round(sorted(col)[len(col) // 2], 5) for col in zip(*enroll_buf[pose])]
+                            try:
+                                _face_save_admin(admin_prints)
+                                log_line(f"face: admin side-pose enrolled {pose}")
+                            except Exception:
+                                pass
+                role = "ADMIN" if match_dist < FACE_MATCH_THRESHOLD else "UNKNOWN"
+                # anti-photo soft gate: strong match but clearly static for long period -> keep UNKNOWN
+                if role == "ADMIN" and (not liveness_ok) and len(motion_yaw) >= 45:
+                    role = "UNKNOWN_STATIC"
+                # unknown event (no image stored)
+                if role in ("UNKNOWN", "UNKNOWN_STATIC") and (t0 - last_unknown_event_t) > 20.0:
+                    last_unknown_event_t = t0
+                    with FACE_LOCK:
+                        FACE_PENDING.append({
+                            "t": ts(), "kind": "face_unknown", "severity": "medium",
+                            "title": "FACE UNKNOWN",
+                            "detail": f"dist={match_dist:.4f} yaw={yaw:.1f} pitch={pitch:.1f} role={role} liveness={int(liveness_ok)}",
+                            "meta": {"dist": round(match_dist,4), "yaw": round(yaw,1), "pitch": round(pitch,1), "liveness": liveness, "role": role}
+                        })
+                        if len(FACE_PENDING) > 100:
+                            del FACE_PENDING[:len(FACE_PENDING)-100]
             faces = [{
                 "x": round(x0, 4), "y": round(y0, 4), "w": round(x1 - x0, 4), "h": round(y1 - y0, 4),
-                "role": role, "match_dist": round(match_dist, 4), "just_enrolled": just_enrolled,
+                "role": role, "match_dist": round(match_dist, 4), "match_pose": match_pose, "just_enrolled": just_enrolled,
                 "yaw": round(yaw, 1), "pitch": round(pitch, 1), "roll": round(roll, 1),
                 "gaze": gaze, "expression": expr,
                 "jaw": round(bs.get("jawOpen", 0.0), 3), "smile": round(smile, 3),
                 "blink_rate": len(blinks),
                 "track_id": f"TRK-{track_seq:04d}", "first_seen": first_seen,
+                "liveness": liveness, "threshold": FACE_MATCH_THRESHOLD,
             }]
             landmarks_ds = [[round(lm[i].x, 4), round(lm[i].y, 4)] for i in range(0, len(lm), 6)]
         dt = time.time() - t0
@@ -1279,7 +1350,7 @@ def _face_worker():
             fps_ema = fps_ema * 0.9 + (1.0 / dt) * 0.1
         ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
         with FACE_LOCK:
-            FACE_STATE.update({"available": True, "reason": "", "faces": faces, "landmarks": landmarks_ds, "fps": round(min(fps_ema, 120.0), 1), "t": ts(), "admin_enrolled": admin_print is not None})
+            FACE_STATE.update({"available": True, "reason": "", "faces": faces, "landmarks": landmarks_ds, "fps": round(min(fps_ema, 120.0), 1), "t": ts(), "admin_enrolled": bool(admin_prints.get("front"))})
             if ok2:
                 FACE_JPEG["data"] = buf.tobytes()
                 FACE_JPEG["seq"] += 1
@@ -1336,5 +1407,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
