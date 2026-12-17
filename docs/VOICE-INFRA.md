@@ -41,11 +41,20 @@ katmanından **bilerek engellenir**; gerçek kapatma ayrı bilinçli komutta.
 
 ## Şimdi dene (indirme yok)
 
-```powershell
+`powershell
 python -m unittest discover -s tests -v      # hepsi dry-run, risksiz
 python machine_voice.py --demo               # metinle komut yaz
 python machine_hands.py                      # 8799'da dinler (dry-run)
-```
+python tools/measure_baseline.py --minutes 5 # THE MACHINE calisirken 5 dk temel olcum
+`
+
+Canli mod (bu makinede faster-whisper/pywinauto/onnxruntime/numpy kurulu; sounddevice eksik):
+`powershell
+python machine_voice.py --wav kayit.wav      # mikrofon yok, wav uzerinden STT testi
+python machine_voice.py --ptt                # sounddevice kuruluysa Enter-ile-konus
+python machine_voice.py                      # sounddevice+VAD ile otomatik dinleme
+`
+NOT: faster-whisper modeli yerelde yoksa ilk yuklemede indirebilir; bilincli calistirin.
 
 ## Sonraki tur (indirmeli) — sadece o zaman
 

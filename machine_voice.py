@@ -169,32 +169,242 @@ def demo_loop(pipe: VoicePipeline):
             AUDIT.write("intent_undelivered", intent.to_dict())
 
 
-def live_loop(pipe: VoicePipeline):
-    """Gercek mikrofon zinciri. sounddevice/openwakeword yoksa net hata."""
+def _energy_vad(samples, threshold=0.012):
+    """Basit enerji VAD (indirimsiz). samples: float32 numpy."""
+    import numpy as np
+
+    if samples is None or len(samples) == 0:
+        return False
+    rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
+    return rms >= threshold
+
+
+class SileroVAD:
+    """Silero VAD ONNX - model dosyasi yerelde varsa kullanir, yoksa None.
+
+    Modeli indirmiyoruz. Dosya yolu: data/silero_vad.onnx veya config silero_vad_path.
+    """
+
+    def __init__(self, model_path: str):
+        import onnxruntime as ort
+        import numpy as np
+
+        self.ort = ort
+        self.np = np
+        self.sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        self.reset()
+
+    def reset(self):
+        self._h = self.np.zeros((2, 1, 64), dtype=self.np.float32)
+        self._c = self.np.zeros((2, 1, 64), dtype=self.np.float32)
+
+    def is_speech(self, chunk_f32, sr=16000, threshold=0.45):
+        # chunk 512 sample (32ms @16k) bekler; farkliysa pad/trim.
+        n = 512 if sr == 16000 else 256
+        x = chunk_f32.astype(self.np.float32).flatten()
+        if len(x) < n:
+            x = self.np.pad(x, (0, n - len(x)))
+        elif len(x) > n:
+            x = x[:n]
+        inp = {"input": x.reshape(1, -1),
+               "h": self._h, "c": self._c,
+               "sr": self.np.array(sr, dtype=self.np.int64)}
+        out, self._h, self._c = self.sess.run(None, inp)
+        prob = float(out.flatten()[0])
+        return prob >= threshold, prob
+
+
+def make_vad():
+    path = CONFIG.get("silero_vad_path") or str(Path(__file__).resolve().parent / "data" / "silero_vad.onnx")
+    if Path(path).exists():
+        try:
+            vad = SileroVAD(path)
+            print(f"[voice] Silero VAD ONNX yuklendi: {path}", flush=True)
+            return ("silero", vad)
+        except Exception as e:
+            print(f"[voice] Silero VAD yuklenemedi ({e}); enerji VAD'a dusuldu", flush=True)
+    return ("energy", None)
+
+
+def live_loop(pipe: VoicePipeline, *, ptt=False, wav_path=None, model_name=None):
+    """Gercek mikrofon zinciri.
+
+    - faster-whisper kurulu (bu makinede var). ILK CALISTIRMADA model
+      indirilebilir; bu yuzden model adi config'den gelir ve kullanici
+      bilincli olarak calistirir.
+    - sounddevice yoksa net hata verir (indirme yapmaz).
+    - Wake word yoksa: --ptt ile Enter'a bas-konus / Enter'a bas-bitir,
+      ya da surekli enerji/Silero VAD ile otomatik segment.
+    """
     try:
-        import sounddevice as sd  # noqa: F401
         import numpy as np
     except Exception as e:
-        print(f"[voice] Canli mod icin bagimlilik eksik: {e}", flush=True)
-        print("[voice] Simdilik: python machine_voice.py --demo", flush=True)
+        print(f"[voice] numpy eksik: {e}", flush=True)
         return
-    print("[voice] Canli mod iskeleti hazir; wake-word/VAD dongusu "
-          "bagimliliklar kurulunca doldurulacak (docs/VOICE-INFRA.md)", flush=True)
-    # TODO(install-sonrasi): openWakeWord -> Silero VAD -> buffer -> STT
+
+    stt = make_stt()
+    if not isinstance(stt, FasterWhisperSTT):
+        print("[voice] Canli STT icin faster-whisper gerekli (pip install faster-whisper).", flush=True)
+        return
+    if model_name:
+        CONFIG["whisper_model"] = model_name
+
+    # Tek seferlik wav testi (mikrofon gerekmez)
+    if wav_path:
+        wp = Path(wav_path)
+        if not wp.exists():
+            print(f"[voice] wav bulunamadi: {wp}", flush=True)
+            return
+        print(f"[voice] wav test: {wp} (model={CONFIG.get('whisper_model')})", flush=True)
+        print("[voice] NOT: model yerelde yoksa faster-whisper ilk seferde indirebilir.", flush=True)
+        stt._load()
+        # faster-whisper dosya yolunu da kabul eder
+        segments, info = stt._model.transcribe(str(wp), language="tr", vad_filter=True)
+        segs = list(segments)
+        text = " ".join(s.text.strip() for s in segs).strip()
+        conf = 0.0
+        if segs:
+            conf = max(0.0, min(1.0, 0.5 + sum(s.avg_logprob for s in segs) / (2 * len(segs))))
+        print(f"[voice] transcript conf={conf:.2f}: {text!r}", flush=True)
+        intent = pipe.process_text(text, stt_confidence=conf)
+        if intent:
+            print(f"[voice] intent: {intent.command_id} {intent.action}", flush=True)
+        return
+
+    try:
+        import sounddevice as sd
+    except Exception as e:
+        print(f"[voice] Canli mikrofon icin sounddevice eksik: {e}", flush=True)
+        print("[voice] Kurulum (onayla): pip install sounddevice", flush=True)
+        print("[voice] Alternatif: python machine_voice.py --wav kayit.wav  (mikrofon gerekmez)", flush=True)
+        return
+
+    vad_kind, vad = make_vad()
+    sr = 16000
+    block = 512 if vad_kind == "silero" else 1024
+    print(f"[voice] CANLI dinleme: model={CONFIG.get('whisper_model')} device={CONFIG.get('whisper_device')} vad={vad_kind}", flush=True)
+    print("[voice] NOT: model yerelde yoksa ilk yuklemede indirebilir (bilincli calistirma).", flush=True)
+    if ptt:
+        print("[voice] PTT modu: Enter'a bas -> konus -> Enter'a bas (Ctrl+C cikis)", flush=True)
+    else:
+        print("[voice] Otomatik VAD modu: konusunca yakalar, sessizlikte gonderir (Ctrl+C cikis)", flush=True)
+
+    stt._load()  # bilincli: kullanici canli modu baslatti
+
+    def handle_audio(samples):
+        if samples is None or len(samples) < sr * 0.3:
+            return
+        # normalize
+        peak = float(np.max(np.abs(samples))) or 1.0
+        audio = (samples / peak).astype(np.float32) if peak > 1.0 else samples.astype(np.float32)
+        text, conf = stt.transcribe_audio(audio, sample_rate=sr)
+        if not text:
+            print("[voice] (bos transkript)", flush=True)
+            return
+        print(f"[voice] duydu conf={conf:.2f}: {text!r}", flush=True)
+        intent = pipe.process_text(text, stt_confidence=conf)
+        if intent is None:
+            return
+        print(f"[voice] intent: {intent.command_id} score={intent.score:.2f} action={intent.action}", flush=True)
+        try:
+            res = pipe.send_to_hands(intent)
+            print(f"[voice] hands: {res}", flush=True)
+        except Exception as e:
+            print(f"[voice] hands'a ulasilamadi ({e}); intent audit'te", flush=True)
+            AUDIT.write("intent_undelivered", intent.to_dict())
+
+    if ptt:
+        while True:
+            try:
+                input("[voice] KAYIT icin Enter... ")
+            except EOFError:
+                break
+            print("[voice] dinleniyor... (Enter ile bitir)", flush=True)
+            buf = []
+
+            def cb(indata, frames, tinfo, status):
+                buf.append(indata.copy().reshape(-1))
+
+            with sd.InputStream(samplerate=sr, channels=1, dtype="float32", blocksize=block, callback=cb):
+                try:
+                    input()
+                except EOFError:
+                    break
+            if not buf:
+                continue
+            handle_audio(np.concatenate(buf))
+        return
+
+    # Otomatik VAD modu
+    buf = []
+    speaking = False
+    silence = 0.0
+    speech_s = 0.0
+    max_silence = 0.8
+    min_speech = 0.35
+    max_speech = 8.0
+
+    def cb(indata, frames, tinfo, status):
+        nonlocal speaking, silence, speech_s, buf
+        chunk = indata.copy().reshape(-1)
+        if vad_kind == "silero" and vad is not None:
+            is_sp, _prob = vad.is_speech(chunk, sr=sr)
+        else:
+            is_sp = _energy_vad(chunk)
+        if is_sp:
+            speaking = True
+            silence = 0.0
+            speech_s += len(chunk) / sr
+            buf.append(chunk)
+        elif speaking:
+            silence += len(chunk) / sr
+            buf.append(chunk)
+            if silence >= max_silence or speech_s >= max_speech:
+                audio = np.concatenate(buf) if buf else None
+                buf = []
+                speaking = False
+                silence = 0.0
+                speech_s = 0.0
+                if vad_kind == "silero" and vad is not None:
+                    vad.reset()
+                if audio is not None and len(audio) >= int(sr * min_speech):
+                    # callback icinde agir is yapma; kuyruga koy
+                    pending.append(audio)
+        else:
+            # sessizlikte tamponu kucuk tut
+            if len(buf) > 0:
+                buf = []
+
+    pending = []
+    with sd.InputStream(samplerate=sr, channels=1, dtype="float32", blocksize=block, callback=cb):
+        while True:
+            try:
+                if pending:
+                    handle_audio(pending.pop(0))
+                else:
+                    time.sleep(0.05)
+            except KeyboardInterrupt:
+                print("\n[voice] cikis", flush=True)
+                break
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="metin girisiyle calistir")
+    ap.add_argument("--ptt", action="store_true", help="canli mod: Enter ile bas-konus")
+    ap.add_argument("--wav", default="", help="tek wav dosyasini transkribe et (mikrofon yok)")
+    ap.add_argument("--model", default="", help="whisper model adi (config override)")
     args = ap.parse_args()
     pipe = VoicePipeline()
+    stt = make_stt()
     print(f"[voice] komut sayisi={len(pipe.book.commands)} "
-          f"face_gate={CONFIG.get('face_gate')} stt={make_stt().name}", flush=True)
+          f"face_gate={CONFIG.get('face_gate')} stt={stt.name}", flush=True)
     if args.demo:
         demo_loop(pipe)
     else:
-        live_loop(pipe)
+        live_loop(pipe, ptt=args.ptt, wav_path=args.wav or None, model_name=args.model or None)
 
 
 if __name__ == "__main__":
     main()
+

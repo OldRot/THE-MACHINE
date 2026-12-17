@@ -86,6 +86,17 @@ class TestHandsDryRun(unittest.TestCase):
         r2 = hands.take_pending_confirmation("evet")
         self.assertTrue(r2["ok"])
 
+    def test_close_app_destructive_then_dry_run(self):
+        # close_app destructive: once onay ister, onaylaninca backend'e gider.
+        hands.PENDING_CONFIRM["intent"] = None
+        it = {"command_id": "close-app", "transcript": "notepad kapat",
+              "action": {"type": "close_app", "destructive": True, "params": {"arg": "notepad"}}}
+        r = hands.execute_intent(it)
+        self.assertEqual(r["result"], "needs_confirm")
+        r2 = hands.execute_intent(it, confirmed_phrase="evet")
+        self.assertTrue(r2["ok"])  # dry-run backend
+        self.assertTrue(r2["verified"])
+
 
 class TestPipeline(unittest.TestCase):
     def test_text_to_intent(self):

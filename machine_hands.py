@@ -59,6 +59,8 @@ class UIABackend:
             return self._focus(params.get("arg", ""))
         if action_type == "open_app":
             return self._open(params.get("arg", ""))
+        if action_type == "close_app":
+            return self._close(params.get("arg", ""))
         if action_type == "media":
             return self._media(params.get("key", ""))
         if action_type == "lock":
@@ -111,6 +113,61 @@ class UIABackend:
         r2 = self._focus(needle)
         return {"ok": r2["ok"], "detail": f"baslatildi pid={proc.pid}",
                 "verified": r2["verified"], "pid": proc.pid}
+
+    def _close(self, needle):
+        """Pencereyi bul -> odakla -> WM_CLOSE -> kayboldugunu dogrula."""
+        if not needle:
+            return {"ok": False, "detail": "pencere adi bos", "verified": False, "pid": None}
+        target = None
+        for w in self._desktop().windows():
+            try:
+                title = w.window_text() or ""
+                if needle.lower() in title.lower():
+                    target = w
+                    break
+            except Exception:
+                continue
+        if target is None:
+            return {"ok": False, "detail": f"pencere bulunamadi: {needle}",
+                    "verified": False, "pid": None}
+        title = target.window_text()
+        pid = None
+        try:
+            pid = target.process_id()
+        except Exception:
+            pass
+        # Once odakla (UIPI icin bu surec elevated olmali)
+        try:
+            target.set_focus()
+        except Exception:
+            pass
+        closed = False
+        err = None
+        try:
+            target.close()  # WM_CLOSE
+            closed = True
+        except Exception as e:
+            err = e
+        # Dogrula: pencere artik yok mu?
+        time.sleep(0.8)
+        still_there = False
+        try:
+            for w in self._desktop().windows():
+                try:
+                    if needle.lower() in (w.window_text() or "").lower():
+                        still_there = True
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if closed and not still_there:
+            return {"ok": True, "detail": f"kapandi: {title}", "verified": True, "pid": pid}
+        if still_there:
+            return {"ok": False, "detail": f"WM_CLOSE gonderildi ama pencere hala acik: {title} ({err})",
+                    "verified": False, "pid": pid}
+        return {"ok": False, "detail": f"kapatilamadi: {title} ({err})",
+                "verified": False, "pid": pid}
 
     def _media(self, key):
         from pywinauto.keyboard import send_keys
@@ -199,9 +256,6 @@ def execute_intent(intent: dict, confirmed_phrase: str = ""):
         # UIA backend bile bunu yapmaz; sadece dry-run'da raporla,
         # gercekte ayri, bilincli komut gerekir (guvenlik).
         res = {"ok": False, "detail": f"{atype} hands katmanindan engellendi (bilincli kapatma komutu kullan)",
-               "verified": False, "pid": None}
-    elif atype == "close_app":
-        res = {"ok": False, "detail": "close_app: once focus_window + WM_CLOSE dogrulamasi gerekli (TODO adapter)",
                "verified": False, "pid": None}
     else:
         notify_node_agent(True)
