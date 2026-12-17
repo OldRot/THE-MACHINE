@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "note": "Sesli komut kalıpları. {arg} placeholder'ı kullanıcı girdisindeki o parçayı yakalar. destructive:true komutlar sesli onay (evet/onayla) ister.",
+  "commands": [
+    {"id": "open-app", "phrases": ["{arg} uygulamasını aç", "{arg} aç", "{arg} başlat"],
+     "action": {"type": "open_app"}, "destructive": false},
+    {"id": "focus-app", "phrases": ["{arg} penceresine odaklan", "{arg} ön plana getir", "{arg} penceresine git"],
+     "action": {"type": "focus_window"}, "destructive": false},
+    {"id": "mute", "phrases": ["sesi kapat", "sessize al"],
+     "action": {"type": "media", "params": {"key": "mute"}}, "destructive": false},
+    {"id": "unmute", "phrases": ["sesi aç"],
+     "action": {"type": "media", "params": {"key": "unmute"}}, "destructive": false},
+    {"id": "lock-screen", "phrases": ["ekranı kilitle", "bilgisayarı kilitle"],
+     "action": {"type": "lock"}, "destructive": false},
+    {"id": "screenshot", "phrases": ["ekran görüntüsü al"],
+     "action": {"type": "screenshot"}, "destructive": false},
+    {"id": "agent-status", "phrases": ["durum nedir", "sistem durumu", "makine durumu"],
+     "action": {"type": "report_status"}, "destructive": false},
+    {"id": "agent-stop", "phrases": ["dur", "iptal et", "vazgeç"],
+     "action": {"type": "stop"}, "destructive": false},
+    {"id": "close-app", "destructive": true,
+     "phrases": ["{arg} uygulamasını kapat", "{arg} kapat"],
+     "action": {"type": "close_app"}},
+    {"id": "shutdown", "destructive": true,
+     "phrases": ["bilgisayarı kapat", "sistemi kapat"],
+     "action": {"type": "shutdown"}},
+    {"id": "restart", "destructive": true,
+     "phrases": ["bilgisayarı yeniden başlat"],
+     "action": {"type": "restart"}}
+  ]
+}

@@ -986,12 +986,18 @@ def _etw_worker():
                 if kind is None:
                     continue
                 ev = _etw_parse_line(kind, line)
+                # Kendi ajaninin actigi surecler ana akisa gurultu olarak dusmesin.
+                _epid = (ev.get("meta") or {}).get("pid")
+                _self = _epid is not None and int(_epid) in _agent_pids()
+                if _self:
+                    ev["meta"]["self"] = True
                 with ETW_LOCK:
                     ETW_STATE["recent"] = ([ev] + ETW_STATE["recent"])[:120]
                     ETW_STATE["count"] += 1
                     ETW_STATE["parsed"] = ETW_STATE.get("parsed", 0) + (1 if ev.get("meta") else 0)
                     ETW_STATE["last_t"] = ev["t"]
-                    ETW_PENDING.append(ev)
+                    if not _self:
+                        ETW_PENDING.append(ev)
                     if len(ETW_PENDING) > 500:
                         del ETW_PENDING[:len(ETW_PENDING)-500]
             rc = proc.poll()
@@ -1087,6 +1093,9 @@ class NodeHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/face"):
             with FACE_LOCK:
                 self._json(dict(FACE_STATE))
+        elif self.path.startswith("/api/agent-state"):
+            self._json({"active": bool(_agent_active()), "until": AGENT_STATE.get("until", 0),
+                        "agent_pids": sorted(_agent_pids())})
         elif self.path.startswith("/api/feed"):
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -1109,6 +1118,18 @@ class NodeHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "not found"}, 404)
     def do_POST(self):
+        if self.path.startswith("/api/agent-state"):
+            try:
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode() or "{}")
+                secs = max(0, min(int(body.get("seconds", 120)), 3600))
+                AGENT_STATE["active"] = bool(body.get("active"))
+                AGENT_STATE["until"] = time.time() + secs
+                log_line(f"agent-state active={AGENT_STATE['active']} for {secs}s")
+                self._json({"ok": True, "active": bool(_agent_active())})
+            except Exception as e:
+                self._json({"error": str(e)}, 400)
+            return
         if self.path.startswith("/api/autostart"):
             try:
                 ln = int(self.headers.get("Content-Length") or 0)
@@ -1193,6 +1214,20 @@ def cmd_serve(args):
 FACE_MODEL = RESOURCE_BASE / "models" / "face_landmarker.task"
 ADMIN_TEMPLATE_PATH = BASE / "admin_template.json"
 FACE_STATE = {"available": False, "reason": "baslatilmadi", "faces": [], "landmarks": [], "fps": 0, "t": None, "admin_enrolled": False, "liveness": None}
+# Voice/hands katmani aktifken face dongusunu yavaslat + kendi PID gurultusunu bastir.
+AGENT_STATE = {"active": False, "until": 0.0}
+AGENT_PIDS_FILE = BASE / "data" / "agent_pids.json"
+
+def _agent_active():
+    return AGENT_STATE.get("active") and time.time() < AGENT_STATE.get("until", 0)
+
+def _agent_pids():
+    try:
+        if AGENT_PIDS_FILE.exists():
+            return set(int(x) for x in json.loads(AGENT_PIDS_FILE.read_text(encoding="utf-8")).get("pids", []))
+    except Exception:
+        pass
+    return set()
 FACE_LOCK = threading.Lock()
 FACE_JPEG = {"data": None, "seq": 0}
 FACE_PENDING = []  # unknown-face events (no image) drained by node worker
@@ -1311,6 +1346,7 @@ def _face_worker():
     motion_yaw = []
     motion_pitch = []
     last_unknown_event_t = 0.0
+    frame_n = 0
     while True:
         ok, frame = cap.read()
         if not ok:
@@ -1443,14 +1479,20 @@ def _face_worker():
         dt = time.time() - t0
         if dt > 0:
             fps_ema = fps_ema * 0.9 + (1.0 / dt) * 0.1
-        ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        # Ajan aktifken: JPEG'i her 3 karede bir uret, donguyu ~12 FPS'e cek.
+        agent_on = _agent_active()
+        frame_n += 1
+        ok2, buf = (False, None)
+        if not agent_on or frame_n % 3 == 0:
+            ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
         with FACE_LOCK:
             FACE_STATE.update({"available": True, "reason": "", "faces": faces, "landmarks": landmarks_ds, "fps": round(min(fps_ema, 120.0), 1), "t": ts(), "admin_enrolled": bool(admin_prints.get("front"))})
             if ok2:
                 FACE_JPEG["data"] = buf.tobytes()
                 FACE_JPEG["seq"] += 1
-        if dt < 0.033:
-            time.sleep(0.033 - dt)
+        target_dt = 0.083 if agent_on else 0.033
+        if dt < target_dt:
+            time.sleep(target_dt - dt)
 
 def clamp01(v):
     return 0.0 if v < 0.0 else 1.0 if v > 1.0 else float(v)
