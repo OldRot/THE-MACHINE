@@ -1,33 +1,47 @@
 {
-  "version": 1,
+  "version": 2,
   "rules": [
     {
       "id": "night-unknown-face",
       "enabled": true,
       "when": {
-        "hour_range": [
-          0,
-          6
-        ],
+        "hour_range": [0, 6],
         "face_role": "UNKNOWN"
       },
       "then": {
         "class": "RELEVANT",
         "severity": "high",
-        "title": "Gece vardiyasi UNKNOWN yuz"
+        "title": "Gece vardiyasi UNKNOWN yuz",
+        "action": "alert"
       }
     },
     {
-      "id": "public-remote-many",
+      "id": "face-unknown-event",
       "enabled": true,
       "when": {
-        "event_kind": "new_public_remote",
-        "min_count": 3
+        "event_kind": "face_unknown",
+        "min_count": 1
       },
       "then": {
         "class": "RELEVANT",
         "severity": "medium",
-        "title": "Coklu public remote baglanti"
+        "title": "UNKNOWN yuz olayi",
+        "action": "log"
+      }
+    },
+    {
+      "id": "public-remote-burst",
+      "enabled": true,
+      "when": {
+        "event_kind": "new_public_remote",
+        "min_count": 3,
+        "window_s": 120
+      },
+      "then": {
+        "class": "RELEVANT",
+        "severity": "medium",
+        "title": "Coklu public remote baglanti (120s pencere)",
+        "action": "alert"
       }
     },
     {
@@ -39,7 +53,8 @@
       "then": {
         "class": "PRESENT",
         "severity": "low",
-        "title": "Yeni listener"
+        "title": "Yeni listener",
+        "action": "log"
       }
     },
     {
@@ -51,7 +66,23 @@
       "then": {
         "class": "FLAGGED",
         "severity": "critical",
-        "title": "Supheli surec adi"
+        "title": "Supheli surec adi",
+        "action": "alert"
+      }
+    },
+    {
+      "id": "etw-process-burst",
+      "enabled": true,
+      "when": {
+        "event_kind": "etw_processstart",
+        "min_count": 8,
+        "window_s": 60
+      },
+      "then": {
+        "class": "PRESENT",
+        "severity": "medium",
+        "title": "60 sn icinde yogun surec baslatma",
+        "action": "log"
       }
     }
   ]

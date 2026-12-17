@@ -82,7 +82,7 @@ def log_line(msg: str):
         pass
 
 console = Console() if RICH else None
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 START_TS = time.time()
 
 # ---------------------------- utils ----------------------------
@@ -439,40 +439,97 @@ def load_rules():
     except Exception:
         return []
 
-def evaluate_rules(rules, *, events, face_role=None, now_dt=None):
+def _rule_match_event(when, e):
+    # event_kind / kind prefix
+    if "event_kind" in when:
+        if str(e.get("kind")) != str(when["event_kind"]):
+            return False
+    if "kind_prefix" in when:
+        if not str(e.get("kind","" )).startswith(str(when["kind_prefix"])):
+            return False
+    if "severity_in" in when:
+        if str(e.get("severity")) not in [str(x) for x in (when.get("severity_in") or [])]:
+            return False
+    if "proc_name_regex" in when:
+        import re as _re
+        try:
+            rx = _re.compile(when["proc_name_regex"], _re.I)
+        except Exception:
+            return False
+        name = str((e.get('meta') or {}).get('name') or e.get('title') or '')
+        if not rx.search(name):
+            return False
+    if "title_regex" in when:
+        import re as _re
+        try:
+            rx = _re.compile(when["title_regex"], _re.I)
+        except Exception:
+            return False
+        if not rx.search(str(e.get('title') or '')):
+            return False
+    return True
+
+def evaluate_rules(rules, *, events, face_role=None, now_dt=None, recent_events=None):
     out = []
     now_dt = now_dt or now()
     hr = now_dt.hour
+    recent_events = recent_events or []
     for r in rules:
+        if not r.get("enabled", True):
+            continue
         when = r.get("when", {})
         ok = True
         if "hour_range" in when:
             a,b = when["hour_range"]
-            if not (int(a) <= hr <= int(b)):
-                ok = False
+            a,b = int(a), int(b)
+            if a <= b:
+                ok = a <= hr <= b
+            else:
+                ok = hr >= a or hr <= b  # wraps midnight
         if ok and "face_role" in when:
-            if str(face_role or "").upper() != str(when["face_role"]).upper():
-                ok = False
-        if ok and "event_kind" in when:
+            want = str(when["face_role"]).upper()
+            got = str(face_role or "").upper()
+            if want == 'UNKNOWN':
+                ok = got.startswith('UNKNOWN')
+            else:
+                ok = (got == want)
+        if ok and "event_kind" in when and "proc_name_regex" not in when and "title_regex" not in when and "kind_prefix" not in when:
+            # simple kind count (backward compat)
             kind = str(when["event_kind"])
             matches = [e for e in events if e.get("kind")==kind]
             min_count = int(when.get("min_count", 1))
+            window_s = int(when.get("window_s", 0) or 0)
+            if window_s > 0:
+                # count in recent+current window by timestamp best-effort
+                cutoff = now_dt.timestamp() - window_s
+                pool = list(recent_events) + list(events)
+                wm = []
+                for e in pool:
+                    if e.get('kind') != kind: continue
+                    try:
+                        et = dt.datetime.strptime(e.get('t',''), '%Y-%m-%d %H:%M:%S').replace(tzinfo=now_dt.tzinfo)
+                        if et.timestamp() >= cutoff: wm.append(e)
+                    except Exception:
+                        wm.append(e)
+                matches = wm
             if len(matches) < min_count:
                 ok = False
-        if ok and "proc_name_regex" in when:
-            import re as _re
-            pat = when["proc_name_regex"]
-            try:
-                rx = _re.compile(pat, _re.I)
-            except Exception:
-                rx = None
-            matches = []
-            if rx:
-                for e in events:
-                    name = str((e.get('meta') or {}).get('name') or e.get('title') or '')
-                    if rx.search(name):
-                        matches.append(e)
-            if len(matches) < int(when.get('min_count', 1)):
+        elif ok and ("event_kind" in when or "kind_prefix" in when or "proc_name_regex" in when or "title_regex" in when):
+            pool = list(events)
+            window_s = int(when.get("window_s", 0) or 0)
+            if window_s > 0:
+                cutoff = now_dt.timestamp() - window_s
+                pool2 = list(recent_events) + list(events)
+                pool = []
+                for e in pool2:
+                    try:
+                        et = dt.datetime.strptime(e.get('t',''), '%Y-%m-%d %H:%M:%S').replace(tzinfo=now_dt.tzinfo)
+                        if et.timestamp() >= cutoff: pool.append(e)
+                    except Exception:
+                        pool.append(e)
+            matches = [e for e in pool if _rule_match_event(when, e)]
+            min_count = int(when.get("min_count", 1))
+            if len(matches) < min_count:
                 ok = False
         if not ok:
             continue
@@ -481,10 +538,44 @@ def evaluate_rules(rules, *, events, face_role=None, now_dt=None):
             "t": ts(),
             "kind": "rule_" + str(r.get("id","rule")),
             "severity": then.get("severity","medium"),
+            "class": then.get("class","PRESENT"),
             "title": then.get("title", r.get("id","rule")),
-            "detail": f"rule={r.get('id')} hour={hr} face_role={face_role}",
-            "meta": {"rule": r.get("id"), "face_role": face_role},
+            "detail": f"rule={r.get('id')} hour={hr} face_role={face_role} class={then.get('class','PRESENT')}",
+            "meta": {"rule": r.get("id"), "face_role": face_role, "class": then.get("class","PRESENT"), "action": then.get("action")},
         })
+    return out
+
+# correlation state
+CORR_STATE = {"last_anomaly_t": 0.0, "last_unknown_face_t": 0.0, "last_emit_t": 0.0}
+
+def evaluate_correlation(*, events, face_role=None, now_ts=None):
+    # 60s correlation: anomaly + unknown face => escalate
+    now_ts = now_ts if now_ts is not None else time.time()
+    out = []
+    try:
+        for e in events:
+            sev = str(e.get('severity','')).lower()
+            kind = str(e.get('kind',''))
+            if sev in ('medium','high','critical') and not kind.startswith('rule_'):
+                CORR_STATE['last_anomaly_t'] = now_ts
+            if kind == 'face_unknown' or str(face_role or '').upper() in ('UNKNOWN','UNKNOWN_STATIC'):
+                if kind == 'face_unknown' or str(face_role or '').upper().startswith('UNKNOWN'):
+                    CORR_STATE['last_unknown_face_t'] = now_ts
+        # face role alone may indicate unknown without explicit event
+        if str(face_role or '').upper().startswith('UNKNOWN'):
+            CORR_STATE['last_unknown_face_t'] = now_ts
+        a = CORR_STATE['last_anomaly_t']; u = CORR_STATE['last_unknown_face_t']
+        if a and u and abs(now_ts - a) <= 60 and abs(now_ts - u) <= 60:
+            if (now_ts - CORR_STATE.get('last_emit_t', 0.0)) >= 30:
+                CORR_STATE['last_emit_t'] = now_ts
+                out.append({
+                    "t": ts(), "kind": "rule_correlation_60s", "severity": "high", "class": "FLAGGED",
+                    "title": "Korelasyon: anomali + UNKNOWN yuz (60s)",
+                    "detail": f"anomaly_age={int(now_ts-a)}s unknown_face_age={int(now_ts-u)}s face_role={face_role}",
+                    "meta": {"rule": "correlation_60s", "face_role": face_role, "class": "FLAGGED"}
+                })
+    except Exception:
+        pass
     return out
 
 def score_events(new_procs, new_listeners, new_remotes, all_procs):
@@ -787,7 +878,11 @@ def _node_worker(interval):
                     with FACE_LOCK:
                         f0 = (FACE_STATE.get("faces") or [None])[0]
                         frole = (f0 or {}).get("role") if f0 else None
-                    events.extend(evaluate_rules(load_rules(), events=events, face_role=frole, now_dt=now()))
+                    # relevance v2: rules + 60s correlation
+                    rules_now = evaluate_rules(load_rules(), events=events, face_role=frole, now_dt=now(), recent_events=recent)
+                    events.extend(rules_now)
+                    corr = evaluate_correlation(events=events, face_role=frole, now_ts=time.time())
+                    events.extend(corr)
                 except Exception:
                     pass
                 recent.extend(events); recent = recent[-200:]
@@ -1407,6 +1502,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
