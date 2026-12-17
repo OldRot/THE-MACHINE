@@ -810,6 +810,8 @@ window.__machine = { state, midnightReset, openCase };
         <span style="color:#9ad39a;min-width:54px">cpu ${(+p.cpu||0).toFixed(1)}</span>
         <span style="color:#9ad39a;min-width:70px">mem ${((+p.mem_rss||0)/1048576).toFixed(0)}MB</span>
         <button data-pid="${p.pid}" data-act="suspend" style="background:#111;color:#ffd27c;border:1px solid #443;cursor:pointer;padding:0 4px">duraklat</button>
+        <button data-pid="${p.pid}" data-act="resume" style="background:#112;color:#9ad3ff;border:1px solid #335;cursor:pointer;padding:0 4px">sur</button>
+        <button data-pid="${p.pid}" data-act="priority_low" style="background:#111;color:#cfc;border:1px solid #343;cursor:pointer;padding:0 4px">dusuk</button>
         <button data-pid="${p.pid}" data-act="terminate" style="background:#200;color:#ff9a9a;border:1px solid #633;cursor:pointer;padding:0 4px">sonlandir</button>
       </div>`;
     }).join('') || '<div style="color:#678">proses verisi yok</div>';

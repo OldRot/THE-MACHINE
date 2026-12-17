@@ -82,7 +82,7 @@ def log_line(msg: str):
         pass
 
 console = Console() if RICH else None
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 START_TS = time.time()
 
 # ---------------------------- utils ----------------------------
@@ -1336,4 +1336,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
